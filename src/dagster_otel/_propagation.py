@@ -358,6 +358,9 @@ def _activate_trace_context(carrier: dict[str, str]) -> None:
 
     New spans started after this call will be children of the trace the carrier came
     from, even though it was published from a different process (or node).
+
+    Not undone here: `_traced_span` restores the context that was current when the
+    step began (Issue #85), so the activation lasts exactly as long as the step.
     """
     ctx = TraceContextTextMapPropagator().extract(carrier)
     otel_context.attach(ctx)

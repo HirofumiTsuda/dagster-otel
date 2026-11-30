@@ -78,7 +78,7 @@ a genuine root: every step derives the same trace_id deterministically from
 import json
 from collections.abc import Sequence
 
-from dagster import DagsterInstance, DagsterRun
+from dagster import DagsterInstance, DagsterRun, get_dagster_logger
 from dagster._core.storage.runs.schema import RunTagsTable
 from dagster._core.storage.runs.sql_run_storage import SqlRunStorage
 from opentelemetry import context as otel_context
@@ -239,6 +239,45 @@ def _read_run_tag(instance: DagsterInstance, run: DagsterRun, key: str) -> str |
     return rows[0]["value"] if rows else None
 
 
+def _parse_carrier(tag_value: str, tag_key: str) -> dict[str, str] | None:
+    """A published trace context, read back from its run tag -- or None, with a
+    warning, if the tag isn't one (Issue #88).
+
+    The tag is not always ours: `EXTERNAL_TRACE_CONTEXT_TAG_KEY` is set by whatever
+    launched the run (CI/CD, another service), so a badly formatted value is outside
+    this library's control, and raising here would fail every traced step of the run
+    before its compute function starts. Telemetry gives up quietly instead, like
+    `traced_dbt()` does for an event it can't make a span from: the step becomes a
+    seeded root, the same as when no context was published at all.
+
+    Logs the key and the reason, never the value, which is whatever the caller put there.
+    """
+    try:
+        parsed = json.loads(tag_value)
+    except ValueError as exc:
+        get_dagster_logger().warning(
+            f"dagster-otel: ignoring run tag {tag_key!r}: not valid JSON ({exc.__class__.__name__})"
+        )
+        return None
+    if not isinstance(parsed, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in parsed.items()
+    ):
+        get_dagster_logger().warning(
+            f"dagster-otel: ignoring run tag {tag_key!r}: expected a JSON object of "
+            "strings (a W3C trace-context carrier)"
+        )
+        return None
+    # Well-formed JSON of the right shape can still carry no usable `traceparent`
+    # (`{}`, or a mangled value). The propagator reads that as an empty context, which
+    # would make the step a root with a random trace_id instead of a seeded one.
+    if not carrier_to_span_context(parsed).is_valid:
+        get_dagster_logger().warning(
+            f"dagster-otel: ignoring run tag {tag_key!r}: no valid W3C `traceparent` in it"
+        )
+        return None
+    return parsed
+
+
 def _find_context_for_step_key(
     instance: DagsterInstance, runs: Sequence[DagsterRun], step_key: str
 ) -> dict[str, str] | None:
@@ -247,9 +286,8 @@ def _find_context_for_step_key(
     tag_key = _TAG_PREFIX + step_key
     for run in runs:
         tag_value = _read_run_tag(instance, run, tag_key)
-        if tag_value is not None:
-            result: dict[str, str] = json.loads(tag_value)
-            return result
+        if tag_value is not None and (carrier := _parse_carrier(tag_value, tag_key)) is not None:
+            return carrier
     return None
 
 
@@ -314,9 +352,11 @@ def find_external_trace_context(
         runs = _ancestor_runs(context)
     for run in runs:
         tag_value = _read_run_tag(context.instance, run, EXTERNAL_TRACE_CONTEXT_TAG_KEY)
-        if tag_value is not None:
-            result: dict[str, str] = json.loads(tag_value)
-            return result
+        if (
+            tag_value is not None
+            and (carrier := _parse_carrier(tag_value, EXTERNAL_TRACE_CONTEXT_TAG_KEY)) is not None
+        ):
+            return carrier
     return None
 
 

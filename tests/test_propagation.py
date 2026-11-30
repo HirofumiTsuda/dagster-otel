@@ -262,7 +262,7 @@ def test_find_upstream_trace_contexts_falls_back_to_ancestor_run() -> None:
 
 def test_seed_run_root_context_sets_current_run_id() -> None:
     """_seed_run_root_context itself just records which run this is (Issue #63) --
-    _DeterministicRunIdGenerator (tests/test_setup.py) is what turns that into a
+    DeterministicRunIdGenerator (tests/test_setup.py) is what turns that into a
     deterministic trace_id, no OTel context activated here at all any more."""
     ctx_a1 = make_context(FakeInstance(), "run-A", ["op1"])
     ctx_a2 = make_context(FakeInstance(), "run-A", ["op2"])

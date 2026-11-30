@@ -35,6 +35,16 @@
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         }
       ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "Time": true, "__name__": true, "instance": true, "job": true, "Value": true },
+            "indexByName": { "job_name": 0, "status": 1, "location": 2 },
+            "renameByName": { "job_name": "Job", "status": "Status", "location": "Code location" }
+          }
+        }
+      ],
       "gridPos": { "h": 6, "w": 8, "x": 8, "y": 0 }
     },
     {
@@ -64,6 +74,16 @@
           "query": "{resource.service.name=\"jaffle_shop_combined_demo\"}",
           "limit": 20,
           "datasource": { "type": "tempo", "uid": "tempo" }
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": { "nested": true, "Service": true },
+            "indexByName": { "traceID": 0, "startTime": 1, "traceName": 2, "traceDuration": 3 },
+            "renameByName": { "traceID": "Trace ID", "startTime": "Start time", "traceName": "Root span", "traceDuration": "Duration" }
+          }
         }
       ],
       "gridPos": { "h": 12, "w": 24, "x": 0, "y": 6 }

@@ -73,11 +73,12 @@ from dagster import (
 from opentelemetry import trace
 from opentelemetry.trace import NonRecordingSpan, Span, Status, StatusCode
 
-from dagster_otel._setup import _sdk_disabled
+from dagster_otel._setup import _sdk_disabled, get_tracer
 from dagster_otel._tracing import _idempotent, traced
 from dagster_otel._types import AssetOrOpExecutionContext
 
-_tracer = trace.get_tracer("dagster_otel.dbt")
+_TRACER_NAME = "dagster_otel.dbt"
+
 
 # Narrower than _tracing.py's own C (bound=ExecutionContext) -- see
 # AssetOrOpExecutionContext's own docstring in _types.py for why
@@ -117,7 +118,7 @@ def _emit_asset_span(asset_key: AssetKey, duration_seconds: float) -> Span:
     """
     end_time = time.time_ns()
     start_time = end_time - int(duration_seconds * 1e9)
-    span = _tracer.start_span(asset_key.to_user_string(), start_time=start_time)
+    span = get_tracer(_TRACER_NAME).start_span(asset_key.to_user_string(), start_time=start_time)
     span.set_attribute("dagster.asset_key", asset_key.to_user_string())
     span.end(end_time=end_time)
     return span
@@ -154,7 +155,9 @@ def _emit_check_span(event: DbtCheckEvent, duration_seconds: float, parent: Span
         check_name = event.check_name or "dbt_check"
         passed = event.passed
 
-    span = _tracer.start_span(check_name, start_time=start_time, context=parent_context)
+    span = get_tracer(_TRACER_NAME).start_span(
+        check_name, start_time=start_time, context=parent_context
+    )
     if event.asset_key is not None:
         span.set_attribute("dagster.asset_key", event.asset_key.to_user_string())
     span.set_attribute("dagster.check_name", check_name)

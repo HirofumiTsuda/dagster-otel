@@ -57,7 +57,6 @@ from typing import Any, Generic, ParamSpec, Protocol, TypeVar, cast, overload
 
 from dagster import OpExecutionContext, get_dagster_logger
 from opentelemetry import context as otel_context
-from opentelemetry import trace
 from opentelemetry.trace import Link
 
 from dagster_otel._logging import TraceContextFilter
@@ -72,10 +71,8 @@ from dagster_otel._propagation import (
     find_upstream_trace_contexts,
     publish_trace_context,
 )
-from dagster_otel._setup import _current_run_id, _sdk_disabled, configure
+from dagster_otel._setup import _current_run_id, _sdk_disabled, configure, get_tracer
 from dagster_otel._types import ExecutionContext
-
-_tracer = trace.get_tracer("dagster_otel")
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -232,7 +229,7 @@ def _open_span(context: ExecutionContext, name: str | None) -> Generator[None, N
     # log lines with the wrong span while both are active.
     dagster_builtin_log = get_dagster_logger()
 
-    with _tracer.start_as_current_span(name, links=links) as span:
+    with get_tracer("dagster_otel").start_as_current_span(name, links=links) as span:
         # Dagster context as span attributes (Issue #9) -- confirmed via a real
         # Jaeger span (2026-09-15) that nothing here was previously attached: every
         # attribute on a span was either OTel SDK boilerplate (otel.scope.name,

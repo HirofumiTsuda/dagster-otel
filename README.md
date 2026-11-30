@@ -188,6 +188,16 @@ Under `opentelemetry-instrument`, which builds the provider from env vars, selec
 OTEL_PYTHON_ID_GENERATOR=dagster_otel opentelemetry-instrument dagster ...
 ```
 
+**To send dagster-otel's spans to a provider that is not the global one** (a test harness with
+its own exporter, an app that keeps one provider per subsystem), pass it in. Nothing is installed
+globally, and the `OTEL_*` variables above are not read, because the provider is yours:
+
+```python
+import dagster_otel
+
+dagster_otel.configure(tracer_provider=my_provider)  # my_provider uses DeterministicRunIdGenerator
+```
+
 Nesting a whole run's trace under an external caller's (a CI/CD pipeline, a
 scheduler, another OTel-instrumented system) is a run tag, not an env var -- set
 `EXTERNAL_TRACE_CONTEXT_TAG_KEY` (exported from `dagster_otel`) at launch time:

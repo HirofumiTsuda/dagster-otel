@@ -189,6 +189,30 @@ def _export_configured() -> bool:
     )
 
 
+class _Settings:
+    """What `configure()` was told, kept as class attributes: one set per process, no
+    instances. Only the TracerProvider the caller handed in, if any (Issue #92)."""
+
+    tracer_provider: trace.TracerProvider | None = None
+
+
+@functools.cache
+def _tracer_for(name: str, provider: trace.TracerProvider | None) -> trace.Tracer:
+    return trace.get_tracer(name, tracer_provider=provider)
+
+
+def get_tracer(name: str) -> trace.Tracer:
+    """The tracer the decorators open their spans with, resolved when a span starts
+    rather than when the module is imported (Issue #92).
+
+    With a provider given to `configure(tracer_provider=...)`, spans go there. Otherwise
+    the global provider, which is what the module-level `trace.get_tracer(...)` calls
+    this replaces did: `trace.get_tracer()` before any provider is installed returns a
+    proxy that follows a global provider installed later.
+    """
+    return _tracer_for(name, _Settings.tracer_provider)
+
+
 def _warn_if_run_traces_will_split(provider: object) -> None:
     """Issue #87: say so when the TracerProvider that is already installed doesn't use
     `DeterministicRunIdGenerator`.
@@ -220,7 +244,7 @@ def _warn_about_generator(generator_name: str) -> None:
     )
 
 
-def configure() -> None:
+def configure(*, tracer_provider: trace.TracerProvider | None = None) -> None:
     """Set up a TracerProvider for the current process, from env vars only
     (OTEL_SERVICE_NAME, OTEL_EXPORTER_OTLP_ENDPOINT / _TRACES_ENDPOINT, etc. -- see
     module docstring).
@@ -229,6 +253,13 @@ def configure() -> None:
     **you don't need to call this yourself** for ordinary use. Exported for the one
     case that isn't ordinary: calling it eagerly (e.g. from a @resource) if you want
     configuration to happen before any step runs rather than lazily on first use.
+
+    :param tracer_provider: Send dagster-otel's spans to this provider instead of the
+        global one (Issue #92). Nothing is installed globally, and the OTEL_* env vars
+        above are not read: the provider is yours, so its exporter, resource and ID
+        generator are too. Give it `DeterministicRunIdGenerator()` or a run with several
+        independent root steps is split across traces (a warning says so). Calling
+        `configure(tracer_provider=...)` again replaces the provider.
 
     Safe to call more than once, from as many places as you like:
     `trace.set_tracer_provider()` is already idempotent by itself (a second call logs
@@ -275,6 +306,18 @@ def configure() -> None:
     story. Both branches above construct their own `TracerProvider`, so this
     applies regardless of whether a real exporter ends up attached.
     """
+    if tracer_provider is not None:
+        # Issue #92: send dagster-otel's spans to this provider, and leave the global one
+        # alone. Not installed globally, and later `configure()` calls (`traced()` makes
+        # one on first use) don't install one either, so the caller's choice stands.
+        # The warning is the same as for a pre-existing global provider: a provider
+        # without `DeterministicRunIdGenerator` splits a run's root steps across traces.
+        _Settings.tracer_provider = tracer_provider
+        _warn_if_run_traces_will_split(tracer_provider)
+        return
+    if _Settings.tracer_provider is not None:
+        return
+
     existing = trace.get_tracer_provider()
     if not isinstance(existing, trace.ProxyTracerProvider):
         # Somebody got there first (the app's own set-up, `opentelemetry-instrument`,

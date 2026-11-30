@@ -1172,6 +1172,22 @@ real but insufficient on their own to fix it.
   provider is theirs, and swapping its ID generator from outside would reach into SDK
   internals. A provider that is not an SDK `TracerProvider` has no generator to check
   and is left alone without a warning.
+
+  **A caller-supplied provider ([Issue #92](https://github.com/HirofumiTsuda/dagster-otel/issues/92)).**
+  The three tracers used to be made once at import with `trace.get_tracer(...)`, which
+  always resolves against the global provider, so spans could not go anywhere else.
+  `configure(tracer_provider=...)` now stores the provider and `get_tracer()` (`_setup.py`)
+  resolves a tracer against it when a span starts. Without one it falls back to the
+  global provider, which is what the old calls did: `trace.get_tracer()` before any
+  provider is installed returns a proxy that follows a global installed later. This was
+  blocked on #87 because a provider handed in has no `DeterministicRunIdGenerator` unless
+  its owner added it, which is exactly #87's failure; it now gets the same one-time
+  warning. A given provider is not installed globally, and the later `configure()` that
+  `traced()` makes on first use returns early, so the caller's choice is not overridden.
+  The setting lives in a class (`_Settings`) used as a namespace rather than a module
+  global, and tracers are cached per `(name, provider)` so replacing the provider takes
+  effect on the next span. `opentelemetry-instrumentation-dagster` can forward
+  `kwargs.get("tracer_provider")` to this.
 - **Two more, purely browser/session-side, found confirming the fix above through
   the actual dashboard UI (not just the API) with a real person watching:**
   - Grafana's session token has a rotation mechanism that can end up needing a

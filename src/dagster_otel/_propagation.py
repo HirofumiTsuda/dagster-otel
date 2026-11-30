@@ -421,11 +421,11 @@ def _seed_run_root_context(context: ExecutionContext) -> None:
     trace_id independently, with no shared state and no race.
 
     Does *not* activate any OTel context (deliberately, Issue #63) -- setting
-    `_current_run_id` (`_setup.py`) instead lets `_DeterministicRunIdGenerator`
+    `_current_run_id` (`_setup.py`) instead lets `DeterministicRunIdGenerator`
     produce the shared trace_id at the point the SDK actually starts the span, with
     no parent context at all, so the resulting span is a genuine root (no
     `parent_span_id` in the exported data) rather than looking like the child of a
-    parent span that was never real. See `_DeterministicRunIdGenerator`'s docstring
+    parent span that was never real. See `DeterministicRunIdGenerator`'s docstring
     for why the previous fake-parent-context approach broke trace-tree tools that
     resolve a trace's root structurally (Grafana's native traces panel, backed by
     Tempo).

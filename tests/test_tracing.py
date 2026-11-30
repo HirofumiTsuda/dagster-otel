@@ -397,7 +397,7 @@ def test_traced_root_falls_back_to_deterministic_seed_without_external_context(
     Issue #63: this used to also assert `span.parent.span_id == 0x1` (the old
     fake-parent-context approach, which broke trace-tree tools resolving a real
     root) -- now a genuine root (no parent at all), same deterministic trace_id
-    via _DeterministicRunIdGenerator instead."""
+    via DeterministicRunIdGenerator instead."""
 
     @traced()
     def root_op(context) -> None:

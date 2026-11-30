@@ -1146,11 +1146,32 @@ real but insufficient on their own to fix it.
   accurately: `"rootServiceName": "<root span not yet received>"` on every trace
   this project has produced through this code path, not just this demo's. **Fixed
   in [Issue #63](https://github.com/HirofumiTsuda/dagster-otel/issues/63)** --
-  `_DeterministicRunIdGenerator` (`_setup.py`), a custom OTel `IdGenerator`, gets
+  `DeterministicRunIdGenerator` (`_setup.py`), a custom OTel `IdGenerator`, gets
   the deterministic `trace_id` without ever activating a parent context at all, so
   the SDK's own `parent_span_id`-recording logic has nothing to attach to. Verified
   after the fix landed: `rootServiceName` resolves correctly, and the dashboard's
   traces panel renders the trace.
+
+  **That fix needs the generator on the provider ([Issue #87](https://github.com/HirofumiTsuda/dagster-otel/issues/87)).**
+  An `IdGenerator` can only be set when a `TracerProvider` is built, and the
+  provider is set once per process, so when something else installed one first
+  (the app's own set-up, `opentelemetry-instrument`, another instrumented library)
+  `configure()`'s install is a no-op and the generator never runs. Spans were still
+  created and exported, so nothing looked wrong, but every step with no real parent got
+  its own random `trace_id` and one run showed up as several traces (reproduced with
+  two independent roots in one run). Three changes: `DeterministicRunIdGenerator` is
+  public, for users who build their own provider; it is registered in the SDK's
+  `opentelemetry_id_generator` entry-point group as `dagster_otel`, so
+  `OTEL_PYTHON_ID_GENERATOR=dagster_otel` selects it under `opentelemetry-instrument`
+  (the same mechanism the AWS X-Ray extension uses for its generator, verified against
+  `opentelemetry-sdk-extension-aws` 2.1.0 and the SDK's `_import_id_generator`); and
+  `configure()` now sees an existing provider, warns once per process if it does not use
+  the generator, and stops retrying the install, which also ends the SDK's "Overriding
+  of current TracerProvider is not allowed" line on every step under `in_process`.
+  Warning rather than replacing or wrapping the user's provider is deliberate: the
+  provider is theirs, and swapping its ID generator from outside would reach into SDK
+  internals. A provider that is not an SDK `TracerProvider` has no generator to check
+  and is left alone without a warning.
 - **Two more, purely browser/session-side, found confirming the fix above through
   the actual dashboard UI (not just the API) with a real person watching:**
   - Grafana's session token has a rotation mechanism that can end up needing a

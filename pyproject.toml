@@ -50,6 +50,9 @@ dependencies = [
     "opentelemetry-exporter-otlp-proto-http >= 1.15, < 2",
 ]
 
+[project.entry-points.opentelemetry_id_generator]
+dagster_otel = "dagster_otel:DeterministicRunIdGenerator"
+
 [dependency-groups]
 test = [
     "pytest >= 7",

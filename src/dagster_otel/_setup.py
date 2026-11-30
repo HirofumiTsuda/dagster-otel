@@ -19,6 +19,7 @@ import contextvars
 import hashlib
 import os
 
+from dagster import get_dagster_logger
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import (
     OTLPSpanExporter as _GrpcOTLPSpanExporter,
@@ -33,7 +34,7 @@ from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
 
 #: Set by _propagation.py's _seed_run_root_context(), immediately before starting a
 #: span that found no real parent to attach to -- read by
-#: _DeterministicRunIdGenerator below. `_traced_span` puts the previous value back when
+#: DeterministicRunIdGenerator below. `_traced_span` puts the previous value back when
 #: the step ends (Issue #85), so one step's run ID can't reach whatever starts next in
 #: the process. The value is only ever *consulted* (via generate_trace_id(), itself only called by
 #: the SDK for a span with no valid parent context at all) on the same code path
@@ -58,7 +59,7 @@ def _trace_id_from_run_id(run_id: str) -> int:
     return int.from_bytes(hashlib.sha256(run_id.encode()).digest()[:16], "big")
 
 
-class _DeterministicRunIdGenerator(IdGenerator):
+class DeterministicRunIdGenerator(IdGenerator):
     """span_id is ordinary random (delegated to RandomIdGenerator); trace_id is
     deterministic -- derived from `_current_run_id` when set, so every step of a run
     that has no real parent to attach to still lands in the same trace as the rest
@@ -76,6 +77,20 @@ class _DeterministicRunIdGenerator(IdGenerator):
     with no valid parent context always gets `parent_span_id` left unset,
     regardless of what `generate_trace_id()` returns -- there's no parent-context
     object here for the SDK to record a reference to in the first place.
+
+    Public (Issue #87) because it only takes effect on a TracerProvider built with it,
+    and `configure()` cannot do that to a provider somebody else installed first. Use
+    it when you create the provider yourself:
+
+        TracerProvider(id_generator=DeterministicRunIdGenerator(), ...)
+
+    or, under `opentelemetry-instrument` (which builds the provider from env vars),
+    select it by its entry-point name:
+
+        OTEL_PYTHON_ID_GENERATOR=dagster_otel
+
+    Without it on the provider, every step of a run with no real parent gets its own
+    random trace_id, so one run is split into several traces.
     """
 
     def __init__(self) -> None:
@@ -173,6 +188,36 @@ def _export_configured() -> bool:
     )
 
 
+_warned_about_id_generator = False
+
+
+def _warn_once_if_run_traces_will_split(provider: object) -> None:
+    """Issue #87: say so, once per process, when the TracerProvider that is already
+    installed doesn't use `DeterministicRunIdGenerator`.
+
+    Everything else keeps working in that case, which is what made it silent: spans are
+    created, parented and exported. Only the run-scoped trace_id is lost, so steps with
+    no real parent each start their own trace and one run shows up as several. A provider
+    that has no `id_generator` attribute is not an SDK `TracerProvider`; there is nothing
+    to check on it, so it is left alone.
+    """
+    global _warned_about_id_generator
+    if _warned_about_id_generator:
+        return
+    generator = getattr(provider, "id_generator", None)
+    if generator is None or isinstance(generator, DeterministicRunIdGenerator):
+        return
+    _warned_about_id_generator = True
+    get_dagster_logger().warning(
+        "dagster-otel: a TracerProvider was already installed in this process, and it does "
+        f"not use DeterministicRunIdGenerator (it uses {type(generator).__name__}). Steps "
+        "with no traced upstream will each start their own trace, so one run can be split "
+        "across several. Build your provider with "
+        "`id_generator=dagster_otel.DeterministicRunIdGenerator()`, or set "
+        "OTEL_PYTHON_ID_GENERATOR=dagster_otel when using `opentelemetry-instrument`."
+    )
+
+
 def configure() -> None:
     """Set up a TracerProvider for the current process, from env vars only
     (OTEL_SERVICE_NAME, OTEL_EXPORTER_OTLP_ENDPOINT / _TRACES_ENDPOINT, etc. -- see
@@ -221,16 +266,25 @@ def configure() -> None:
     rather than silently falling back, so a typo'd protocol value fails loudly instead
     of quietly keeping gRPC.
 
-    Uses `_DeterministicRunIdGenerator` (Issue #63) rather than the SDK's default
+    Uses `DeterministicRunIdGenerator` (Issue #63) rather than the SDK's default
     `RandomIdGenerator`, so `_propagation.py`'s `_seed_run_root_context` can give
     every parentless step of a run the same `trace_id` without attaching a fake
     parent span context to carry it -- see that class's docstring for the full
     story. Both branches above construct their own `TracerProvider`, so this
     applies regardless of whether a real exporter ends up attached.
     """
+    existing = trace.get_tracer_provider()
+    if not isinstance(existing, trace.ProxyTracerProvider):
+        # Somebody got there first (the app's own set-up, `opentelemetry-instrument`,
+        # another instrumented library), or an earlier call here did. Installing is a
+        # no-op either way, and the SDK logs "Overriding of current TracerProvider is
+        # not allowed" on each attempt -- once per step under `in_process`. Leave it.
+        _warn_once_if_run_traces_will_split(existing)
+        return
+
     if not _export_configured():
         trace.set_tracer_provider(
-            TracerProvider(resource=Resource.create(), id_generator=_DeterministicRunIdGenerator())
+            TracerProvider(resource=Resource.create(), id_generator=DeterministicRunIdGenerator())
         )
         return
 
@@ -241,7 +295,7 @@ def configure() -> None:
     timeout = None if has_explicit_timeout else _DEFAULT_OTLP_TIMEOUT_SECONDS
 
     provider = TracerProvider(
-        resource=Resource.create(), id_generator=_DeterministicRunIdGenerator()
+        resource=Resource.create(), id_generator=DeterministicRunIdGenerator()
     )
     provider.add_span_processor(SimpleSpanProcessor(_build_otlp_exporter(timeout)))
     trace.set_tracer_provider(provider)

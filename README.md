@@ -171,6 +171,23 @@ working), just never sent anywhere, so trying `@traced()` with zero setup never 
 a surprise network call. See [docs/design.md](docs/design.md) for the one deliberate
 tradeoff this makes.
 
+**If your process already has a `TracerProvider`** (your own app set-up, `opentelemetry-instrument`,
+another instrumented library), dagster-otel cannot replace it, and a run with several independent
+root steps would be split into several traces. dagster-otel logs one warning when it sees this.
+Give that provider `DeterministicRunIdGenerator` and the run stays in one trace:
+
+```python
+from dagster_otel import DeterministicRunIdGenerator
+
+provider = TracerProvider(id_generator=DeterministicRunIdGenerator(), ...)
+```
+
+Under `opentelemetry-instrument`, which builds the provider from env vars, select it by name instead:
+
+```sh
+OTEL_PYTHON_ID_GENERATOR=dagster_otel opentelemetry-instrument dagster ...
+```
+
 Nesting a whole run's trace under an external caller's (a CI/CD pipeline, a
 scheduler, another OTel-instrumented system) is a run tag, not an env var -- set
 `EXTERNAL_TRACE_CONTEXT_TAG_KEY` (exported from `dagster_otel`) at launch time:

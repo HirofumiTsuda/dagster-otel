@@ -67,7 +67,7 @@ from opentelemetry import trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from dagster_otel._propagation import EXTERNAL_TRACE_CONTEXT_TAG_KEY
-from dagster_otel._setup import configure
+from dagster_otel._setup import _sdk_disabled, configure
 
 _tracer = trace.get_tracer("dagster_otel")
 
@@ -167,6 +167,9 @@ def _traced_tick_decorator(
 
             @wraps(func)
             def inner(context: Any, *args: Any, **kwargs: Any) -> Any:
+                if _sdk_disabled():  # Issue #89: nothing traced, nothing tagged
+                    yield from func(context, *args, **kwargs)
+                    return
                 with _tick_span(name, context_attributes(context, name)) as carrier:
                     for item in func(context, *args, **kwargs):
                         yield _tag_tick_result(item, carrier)
@@ -175,6 +178,8 @@ def _traced_tick_decorator(
 
             @wraps(func)
             def inner(context: Any, *args: Any, **kwargs: Any) -> Any:
+                if _sdk_disabled():  # Issue #89: nothing traced, nothing tagged
+                    return func(context, *args, **kwargs)
                 with _tick_span(name, context_attributes(context, name)) as carrier:
                     return _tag_tick_result(func(context, *args, **kwargs), carrier)
 

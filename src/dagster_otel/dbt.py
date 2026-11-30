@@ -73,6 +73,7 @@ from dagster import (
 from opentelemetry import trace
 from opentelemetry.trace import NonRecordingSpan, Span, Status, StatusCode
 
+from dagster_otel._setup import _sdk_disabled
 from dagster_otel._tracing import _idempotent, traced
 from dagster_otel._types import AssetOrOpExecutionContext
 
@@ -186,6 +187,9 @@ def _traced_dbt_decorator(
         def inner(context: C, *args: P.args, **kwargs: P.kwargs) -> Generator[Y, None, None]:
             # AssetCheckResult.asset_key is itself `AssetKey | None` (see
             # _emit_check_span's docstring), hence the Optional key here too.
+            if _sdk_disabled():  # Issue #89: no step span, no per-node spans
+                yield from func(context, *args, **kwargs)
+                return
             asset_spans: dict[AssetKey | None, Span] = {}
             for event in traced_func(context, *args, **kwargs):
                 metadata = dict(event.metadata) if event.metadata else {}

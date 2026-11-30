@@ -72,7 +72,7 @@ from dagster_otel._propagation import (
     find_upstream_trace_contexts,
     publish_trace_context,
 )
-from dagster_otel._setup import _current_run_id, configure
+from dagster_otel._setup import _current_run_id, _sdk_disabled, configure
 from dagster_otel._types import ExecutionContext
 
 _tracer = trace.get_tracer("dagster_otel")
@@ -122,6 +122,12 @@ def _traced_span(context: ExecutionContext, name: str | None) -> Generator[None,
     every attach and set made in between in one place, however `_open_span` got there,
     including when it raises before its span starts.
     """
+    if _sdk_disabled():
+        # Issue #89: the kill switch means no span, no lookups, no run tag -- just the
+        # step's own function. Checked per call, after the decorator has already
+        # chosen its generator/coroutine/plain wrapper, which can't depend on it.
+        yield
+        return
     context_token = otel_context.attach(otel_context.get_current())
     run_id_token = _current_run_id.set(_current_run_id.get())
     try:

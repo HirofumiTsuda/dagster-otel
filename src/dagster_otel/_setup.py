@@ -142,6 +142,21 @@ def _build_otlp_exporter(timeout: float | None) -> SpanExporter:
     return exporter_class(timeout=timeout)
 
 
+def _sdk_disabled() -> bool:
+    """Whether `OTEL_SDK_DISABLED=true` is set -- the spec's own kill switch (Issue #89).
+
+    Read on every call rather than once at import: the decorators run in whatever
+    process Dagster starts for a step, and a user flipping the variable (during an
+    incident, a load test) expects the next run to honor it.
+
+    The decorators check this first and then just call the wrapped function: no
+    `configure()`, no ancestor-run walk, no run-tag read or write, no span. The spec says
+    a disabled SDK is a no-op, and the expensive, side-effecting parts here are the
+    run-storage I/O and the tag written to every run, not span creation.
+    """
+    return os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true"
+
+
 def _export_configured() -> bool:
     """Whether the caller has actually opted into sending spans somewhere.
 
@@ -150,7 +165,7 @@ def _export_configured() -> bool:
     presence rather than trying anything cleverer -- see `configure()`'s docstring
     for the real tradeoff this makes (and doesn't try to detect).
     """
-    if os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true":
+    if _sdk_disabled():
         return False
     return bool(
         os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")

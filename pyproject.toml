@@ -19,12 +19,21 @@ keywords = [
     "tracing",
     "observability",
     "distributed-tracing",
+    "dbt",
+    "jaeger",
+    "tempo",
+    "log-correlation",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
     "Topic :: System :: Monitoring",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
@@ -85,6 +94,9 @@ demo = [
 
 [project.urls]
 Home = "https://github.com/HirofumiTsuda/dagster-otel"
+Source = "https://github.com/HirofumiTsuda/dagster-otel"
+Issues = "https://github.com/HirofumiTsuda/dagster-otel/issues"
+Documentation = "https://github.com/HirofumiTsuda/dagster-otel#readme"
 Changelog = "https://github.com/HirofumiTsuda/dagster-otel/blob/main/CHANGELOG.md"
 
 [tool.hatch.version]

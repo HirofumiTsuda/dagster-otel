@@ -7,6 +7,30 @@ on:
     branches: [main]
 
 jobs:
+  # Which kinds of file this change touches, so the Dagster-floor job below only runs
+  # when Python or the package's metadata changed. A README or docs change cannot move
+  # what the floor job checks (the suite against the oldest supported Dagster).
+  changes:
+    runs-on: ubuntu-latest
+    # paths-filter lists a pull request's files through the API.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      python: ${{ steps.filter.outputs.python }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dorny/paths-filter@v4.0.3
+        id: filter
+        with:
+          filters: |
+            python:
+              - "**.py"
+              # The declared dependency floors live here.
+              - pyproject.toml
+              - .github/workflows/ci.yml
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -25,6 +49,8 @@ jobs:
   # floor (requires-python), and old enough for any Dagster minor worth supporting.
   # Plain venv + `uv pip`, not `uv sync`: the lockfile pins the latest Dagster.
   test-dagster-floor:
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

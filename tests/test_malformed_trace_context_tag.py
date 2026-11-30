@@ -116,5 +116,7 @@ def test_a_real_run_with_a_bad_external_context_still_succeeds_as_a_root(
     assert tagged_job.execute_in_process().success
     finished = {s.name: s for s in spans.get_finished_spans()}
     assert finished["root_op"].parent is None
-    assert finished["child_op"].parent is not None
-    assert finished["child_op"].parent.span_id == finished["root_op"].context.span_id
+    root_context = finished["root_op"].context
+    child_parent = finished["child_op"].parent
+    assert root_context is not None and child_parent is not None
+    assert child_parent.span_id == root_context.span_id

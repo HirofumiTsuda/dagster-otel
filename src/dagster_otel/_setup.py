@@ -16,6 +16,7 @@ building a parallel config surface. Set OTEL_SERVICE_NAME / OTEL_EXPORTER_OTLP_E
 """
 
 import contextvars
+import functools
 import hashlib
 import os
 
@@ -188,12 +189,9 @@ def _export_configured() -> bool:
     )
 
 
-_warned_about_id_generator = False
-
-
-def _warn_once_if_run_traces_will_split(provider: object) -> None:
-    """Issue #87: say so, once per process, when the TracerProvider that is already
-    installed doesn't use `DeterministicRunIdGenerator`.
+def _warn_if_run_traces_will_split(provider: object) -> None:
+    """Issue #87: say so when the TracerProvider that is already installed doesn't use
+    `DeterministicRunIdGenerator`.
 
     Everything else keeps working in that case, which is what made it silent: spans are
     created, parented and exported. Only the run-scoped trace_id is lost, so steps with
@@ -201,16 +199,20 @@ def _warn_once_if_run_traces_will_split(provider: object) -> None:
     that has no `id_generator` attribute is not an SDK `TracerProvider`; there is nothing
     to check on it, so it is left alone.
     """
-    global _warned_about_id_generator
-    if _warned_about_id_generator:
-        return
     generator = getattr(provider, "id_generator", None)
     if generator is None or isinstance(generator, DeterministicRunIdGenerator):
         return
-    _warned_about_id_generator = True
+    _warn_about_generator(type(generator).__name__)
+
+
+@functools.cache
+def _warn_about_generator(generator_name: str) -> None:
+    """The warning itself. Cached so it is logged once per process (and once more only
+    if the installed generator's type changes): `configure()` runs on every step, and
+    under `in_process` that is the same process every time."""
     get_dagster_logger().warning(
         "dagster-otel: a TracerProvider was already installed in this process, and it does "
-        f"not use DeterministicRunIdGenerator (it uses {type(generator).__name__}). Steps "
+        f"not use DeterministicRunIdGenerator (it uses {generator_name}). Steps "
         "with no traced upstream will each start their own trace, so one run can be split "
         "across several. Build your provider with "
         "`id_generator=dagster_otel.DeterministicRunIdGenerator()`, or set "
@@ -279,7 +281,7 @@ def configure() -> None:
         # another instrumented library), or an earlier call here did. Installing is a
         # no-op either way, and the SDK logs "Overriding of current TracerProvider is
         # not allowed" on each attempt -- once per step under `in_process`. Leave it.
-        _warn_once_if_run_traces_will_split(existing)
+        _warn_if_run_traces_will_split(existing)
         return
 
     if not _export_configured():

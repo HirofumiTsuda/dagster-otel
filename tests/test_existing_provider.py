@@ -32,7 +32,7 @@ def current_provider(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untype
         monkeypatch.setattr(trace, "set_tracer_provider", installed.append)
         return installed
 
-    monkeypatch.setattr(setup, "_warned_about_id_generator", False)
+    setup._warn_about_generator.cache_clear()
     return use
 
 

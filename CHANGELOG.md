@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.6.1](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.6.1) - 2026-11-30
+
+### Changed
+
+- The PyPI page is fuller ([#130](https://github.com/HirofumiTsuda/dagster-otel/pull/130)). It lists Source, Issues and Documentation links, keywords for dbt, Jaeger and Tempo, and Python 3.10 to 3.13 classifiers, so the "Python versions" badge shows the versions instead of just `3`. The suite passes on each of those versions. No code changed.
+
 ## [0.6.0](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.6.0) - 2026-11-30
 
 ### Added

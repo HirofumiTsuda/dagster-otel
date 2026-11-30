@@ -4,6 +4,17 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.2](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.5.2) - 2026-11-30
+
+### Changed
+
+- **`OTEL_SDK_DISABLED=true` now turns dagster-otel off, not only the export** ([#89](https://github.com/HirofumiTsuda/dagster-otel/issues/89)). `traced()`, `traced_dbt()`, `traced_sensor()` and `traced_schedule()` call your function as is: no spans, no ancestor-run lookups, no run-tag reads, and no tag written to every run or added to a sensor's `RunRequest`s. Before, only the exporter was left out, so the run-storage I/O and the run tags kept happening. The variable is read on every call. Nothing changes when it is unset or not `true`.
+
+### Fixed
+
+- `@traced()` no longer leaks its OTel context into the next step or run in the same process ([#85](https://github.com/HirofumiTsuda/dagster-otel/issues/85)). Under `in_process` execution (`execute_in_process()`, `in_process_executor`), a step with no traced upstream became a child of an unrelated earlier step instead of a root, and a second run in the same process landed in the first run's trace. The context and the run ID are now restored when the step ends. `multiprocess` and `k8s_job_executor` were not affected.
+- A run tag that doesn't hold a trace context no longer fails the step ([#88](https://github.com/HirofumiTsuda/dagster-otel/issues/88)). `EXTERNAL_TRACE_CONTEXT_TAG_KEY` is set by whatever launches the run, and one badly formatted value used to fail every traced step of it. Invalid JSON, anything but an object of strings, and a carrier with no valid `traceparent` (including `{}`) are now ignored with a warning that names the tag, not its value. The step becomes a root, as when no context was published.
+
 ## [0.5.1](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.5.1) - 2026-09-27
 
 ### Fixed

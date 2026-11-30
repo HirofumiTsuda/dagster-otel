@@ -4,6 +4,18 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.6.0](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.6.0) - 2026-11-30
+
+### Added
+
+- **`DeterministicRunIdGenerator` is public, and selectable by name** ([#87](https://github.com/HirofumiTsuda/dagster-otel/issues/87)). The per-run `trace_id` that keeps a run's independent root steps in one trace comes from this ID generator, and it only works on a `TracerProvider` built with it. When something installed a provider first (your own set-up, `opentelemetry-instrument`, another instrumented library), dagster-otel's own install was a silent no-op and one run showed up as several traces. Now you can pass it yourself, `TracerProvider(id_generator=DeterministicRunIdGenerator())`, or set `OTEL_PYTHON_ID_GENERATOR=dagster_otel` under `opentelemetry-instrument`: it is registered in the SDK's `opentelemetry_id_generator` entry-point group.
+- **`configure(tracer_provider=...)`** sends dagster-otel's spans to a provider that is not the global one ([#92](https://github.com/HirofumiTsuda/dagster-otel/issues/92)), for example a test harness with its own exporter. Nothing is installed globally and the `OTEL_*` variables are not read. Without it, spans go to the global provider as before. `opentelemetry-instrumentation-dagster` can forward its `tracer_provider` kwarg to this.
+
+### Changed
+
+- If a `TracerProvider` is already installed and does not use `DeterministicRunIdGenerator`, dagster-otel now logs one warning per process saying so and how to fix it, instead of staying silent ([#87](https://github.com/HirofumiTsuda/dagster-otel/issues/87)). It also stops trying to install a provider over an existing one, which ends the SDK's "Overriding of current TracerProvider is not allowed" line on every step under `in_process`. A provider passed to `configure(tracer_provider=...)` gets the same warning.
+- `_DeterministicRunIdGenerator` is now `DeterministicRunIdGenerator`. The old name was private and is gone; nothing else is affected.
+
 ## [0.5.2](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.5.2) - 2026-11-30
 
 ### Changed

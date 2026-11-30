@@ -23,10 +23,21 @@ third-party decorator, and without monkeypatching Dagster internals.
 *A real trace from the included example -- `traced_dbt()` turns one opaque
 `@dbt_assets` step into a real `step → asset → check` tree.*
 
+What you get in your tracing backend:
+
+- One span per op or asset step, named after the node Dagster runs, with the run, job, step and asset keys as attributes.
+- A step's span is the child of its upstream step's span, even when the steps run in different processes or on different nodes.
+- All the steps of a run share one trace, including the ones with no upstream. A step that depends on several others gets a link to each one beyond its parent.
+- A retry is linked to the attempt before it.
+- For `@dbt_assets`, a `step -> asset -> check` tree: one span per dbt model and per dbt test.
+- Sensor and schedule ticks get a span, and the run a tick launches nests under it.
+- Log lines written through `context.log` carry the span's `trace_id` and `span_id`, for a logger that reads them.
+
 ## Table of Contents
 
-- [Installation](#installation)
+- [Quick start](#quick-start)
 - [Usage](#usage)
+- [When it does not apply](#when-it-does-not-apply)
 - [Configuration](#configuration)
 - [Compatibility](#compatibility)
 - [Why this exists](#why-this-exists)
@@ -34,13 +45,34 @@ third-party decorator, and without monkeypatching Dagster internals.
 - [Roadmap](#roadmap)
 - [License](#license)
 
-## Installation
+## Quick start
 
 ```sh
 pip install dagster-otel
 ```
 
+```python
+from dagster import asset
+from dagster_otel import traced
+
+@asset
+@traced()
+def my_asset(context) -> None:
+    ...
+```
+
+```sh
+OTEL_SERVICE_NAME=my_pipeline \
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317 \
+dagster dev -f definitions.py
+```
+
+That is all the set-up there is. There is no `@resource` to add and no root step to mark. Spans are sent only when an endpoint is set. See [Usage](#usage) for ops, dbt, sensors and schedules.
+
 ## Usage
+
+### Ops and assets
+
 
 ```python
 from dagster import asset, job, op
@@ -77,6 +109,8 @@ usually runs in its own process, sometimes on its own node, so trace context is
 propagated via Dagster's own run storage rather than in-process memory. See
 [docs/design.md](docs/design.md) for how, and what's verified vs. still assumed.
 
+### What the trace looks like
+
 The actual trace shape for a multi-root, fan-in graph (`root_a`/`root_b` independent,
 `merge_op` depending on both) -- verified against real Dagster + Jaeger, not just
 drawn for illustration:
@@ -92,6 +126,8 @@ graph TD
 `merge_op` gets a real parent (`root_a`, deterministic) plus a `Link` to the other
 dependency it can't have as a second parent -- both relationships stay visible on
 the span, not just whichever upstream happened to be found first.
+
+### dbt
 
 For `@dbt_assets`, `dagster_otel.dbt.traced_dbt()` is a drop-in replacement for
 `@traced()` that additionally opens a child span per dbt node (model/seed/test),
@@ -111,6 +147,8 @@ In Jaeger, that's a real `step → asset → check` tree, not one opaque span fo
 whole `dbt build` -- see the screenshot at the top of this README (the real
 jaffle_shop example: 16 spans, 1 step + 3 assets + 12 checks), each with the
 accurate duration dbt itself measured.
+
+### Sensors and schedules
 
 For `@sensor`/`@schedule` tick evaluation -- what decides whether a run happens,
 before any run_id exists, so `@traced()` itself doesn't apply -- use
@@ -139,6 +177,8 @@ backend -- so "why did/didn't this run fire" is answerable from the trace direct
 See [docs/design.md](docs/design.md) for the full design and real-Jaeger
 verification.
 
+### Not for `@graph_asset`
+
 `@traced()` doesn't belong on a `@graph_asset`'s own decorated function --
 that function is a definition-time *composition* of other ops (it wires up
 which `@op` depends on which, called once at definition time), not a
@@ -148,7 +188,17 @@ to use in the first place. Put `@traced()` on the individual `@op`s the
 `context`, same as any other op, and tracing them already covers everything
 that actually executes under the graph asset.
 
+## When it does not apply
+
+- **No endpoint set.** Without `OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._TRACES_ENDPOINT`), spans are created but not sent, so nothing shows up in your backend.
+- **`OTEL_SDK_DISABLED=true`.** The decorators call your function as it is: no spans, no run tags.
+- **You already have a `TracerProvider`.** A run with several independent root steps is split across traces unless that provider uses `DeterministicRunIdGenerator`, see [Already have a `TracerProvider`](#already-have-a-tracerprovider).
+- **`@graph_asset`.** Its own function is not a step, so `@traced()` does not go on it, see [Not for `@graph_asset`](#not-for-graph_asset).
+- **Dagster 1.9 and older.** Not supported, see [Compatibility](#compatibility).
+
 ## Configuration
+
+### Environment variables
 
 Standard OTel environment variables -- nothing bespoke:
 
@@ -171,7 +221,9 @@ working), just never sent anywhere, so trying `@traced()` with zero setup never 
 a surprise network call. See [docs/design.md](docs/design.md) for the one deliberate
 tradeoff this makes.
 
-**If your process already has a `TracerProvider`** (your own app set-up, `opentelemetry-instrument`,
+### Already have a `TracerProvider`?
+
+If your process already has a `TracerProvider` (your own app set-up, `opentelemetry-instrument`,
 another instrumented library), dagster-otel cannot replace it, and a run with several independent
 root steps would be split into several traces. dagster-otel logs one warning when it sees this.
 Give that provider `DeterministicRunIdGenerator` and the run stays in one trace:
@@ -188,7 +240,9 @@ Under `opentelemetry-instrument`, which builds the provider from env vars, selec
 OTEL_PYTHON_ID_GENERATOR=dagster_otel opentelemetry-instrument dagster ...
 ```
 
-**To send dagster-otel's spans to a provider that is not the global one** (a test harness with
+### Send spans to a provider that is not the global one
+
+To send dagster-otel's spans to a provider that is not the global one (a test harness with
 its own exporter, an app that keeps one provider per subsystem), pass it in. Nothing is installed
 globally, and the `OTEL_*` variables above are not read, because the provider is yours:
 
@@ -197,6 +251,8 @@ import dagster_otel
 
 dagster_otel.configure(tracer_provider=my_provider)  # my_provider uses DeterministicRunIdGenerator
 ```
+
+### Nest a run under an external trace
 
 Nesting a whole run's trace under an external caller's (a CI/CD pipeline, a
 scheduler, another OTel-instrumented system) is a run tag, not an env var -- set
@@ -261,11 +317,14 @@ Requires Python 3.10+ (matches Dagster's own floor).
 
 ## Why this exists
 
-See [docs/design.md](docs/design.md) for the full rationale, including a comparison
-against prior art ([formenergy-observability](https://github.com/Form-Energy/formenergy-observability),
-a monkeypatch-based prototype) and the design decisions (no monkeypatching, decorators
-stack under Dagster's own `@op`/`@asset` rather than replacing it, log correlation via
-a public `logging.Filter` on `context.log`).
+Dagster does not produce OpenTelemetry traces, and the request for it ([dagster-io/dagster#12353](https://github.com/dagster-io/dagster/issues/12353)) has been open since 2023. `dagster-otel` adds them in a way that leaves your definitions alone:
+
+- A decorator that stacks under your own `@op` or `@asset`. Dagster still owns your definitions.
+- No monkeypatching of Dagster.
+- Trace context travels in Dagster's own run tags, so it crosses processes and nodes without a side channel.
+- Log correlation goes through a public `logging.Filter` on `context.log`.
+
+See [docs/design.md](docs/design.md) for the full rationale, including a comparison against prior art ([formenergy-observability](https://github.com/Form-Energy/formenergy-observability), a monkeypatch-based prototype).
 
 ## Contributing
 

@@ -15,7 +15,7 @@ A tick isn't a step of a run -- unlike `traced()`/`traced_dbt()`, there's no run
 yet at evaluation time, and so no upstream-step trace context to look up
 (`_propagation.py`'s whole lookup chain is keyed on `context.instance` + a run's own
 tags, neither of which exist for a tick). So each tick is simply a fresh root span (a
-plain `_tracer.start_as_current_span()` call, no `_ancestor_runs`/
+plain `get_tracer(...).start_as_current_span()` call, no `_ancestor_runs`/
 `_seed_run_root_context`/deterministic-trace_id machinery at all) -- considerably
 simpler than `traced()`'s own span-opening logic, confirmed unnecessary here precisely
 *because* a tick is a single process/single function call, not something that can be
@@ -63,13 +63,10 @@ from functools import wraps
 from typing import Any, Concatenate, ParamSpec, Protocol, TypeVar, overload
 
 from dagster import RunRequest, ScheduleEvaluationContext, SensorEvaluationContext, SensorResult
-from opentelemetry import trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from dagster_otel._propagation import EXTERNAL_TRACE_CONTEXT_TAG_KEY
-from dagster_otel._setup import _sdk_disabled, configure
-
-_tracer = trace.get_tracer("dagster_otel")
+from dagster_otel._setup import _sdk_disabled, configure, get_tracer
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -138,7 +135,7 @@ def _tick_span(name: str, attributes: dict[str, Any]) -> Generator[dict[str, str
     needs its own first-use configuration the same way.
     """
     configure()
-    with _tracer.start_as_current_span(name) as span:
+    with get_tracer("dagster_otel").start_as_current_span(name) as span:
         for key, attr_value in attributes.items():
             span.set_attribute(key, attr_value)
         carrier: dict[str, str] = {}

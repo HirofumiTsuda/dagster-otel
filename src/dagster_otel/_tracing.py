@@ -56,6 +56,7 @@ from functools import wraps
 from typing import Any, Generic, ParamSpec, Protocol, TypeVar, cast, overload
 
 from dagster import OpExecutionContext, get_dagster_logger
+from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.trace import Link
 
@@ -71,7 +72,7 @@ from dagster_otel._propagation import (
     find_upstream_trace_contexts,
     publish_trace_context,
 )
-from dagster_otel._setup import configure
+from dagster_otel._setup import _current_run_id, configure
 from dagster_otel._types import ExecutionContext
 
 _tracer = trace.get_tracer("dagster_otel")
@@ -107,6 +108,32 @@ class _TracedDecorator(Protocol):
 
 @contextmanager
 def _traced_span(context: ExecutionContext, name: str | None) -> Generator[None, None, None]:
+    """Opens the step's span, and puts back what it changed in this process (Issue #85).
+
+    `_open_span` activates the upstream's trace context (`_activate_trace_context`) and
+    records the run ID for the deterministic trace_id (`_seed_run_root_context`), and
+    neither is undone when the span ends. Under `multiprocess`/`k8s_job_executor` each
+    step has its own process, so nobody notices. Under `in_process` (`execute_in_process()`,
+    `in_process_executor`) the next step, or the next run, started from whatever the last
+    step left current: it became a child of a step of another run, or of an unrelated
+    step of the same run, instead of a root with its own trace_id.
+
+    Snapshotting the context on the way in and detaching to it on the way out undoes
+    every attach and set made in between in one place, however `_open_span` got there,
+    including when it raises before its span starts.
+    """
+    context_token = otel_context.attach(otel_context.get_current())
+    run_id_token = _current_run_id.set(_current_run_id.get())
+    try:
+        with _open_span(context, name):
+            yield
+    finally:
+        _current_run_id.reset(run_id_token)
+        otel_context.detach(context_token)
+
+
+@contextmanager
+def _open_span(context: ExecutionContext, name: str | None) -> Generator[None, None, None]:
     # Issue #95: with no explicit span name, name the span after the node Dagster is
     # actually running, resolved here at run time -- not `func.__name__` at decoration
     # time, which `traced()` (applied underneath `@op`/`@asset`) can't correct for

@@ -33,8 +33,9 @@ from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
 
 #: Set by _propagation.py's _seed_run_root_context(), immediately before starting a
 #: span that found no real parent to attach to -- read by
-#: _DeterministicRunIdGenerator below, never reset afterwards. Safe not to reset:
-#: this is only ever *consulted* (via generate_trace_id(), itself only called by
+#: _DeterministicRunIdGenerator below. `_traced_span` puts the previous value back when
+#: the step ends (Issue #85), so one step's run ID can't reach whatever starts next in
+#: the process. The value is only ever *consulted* (via generate_trace_id(), itself only called by
 #: the SDK for a span with no valid parent context at all) on the same code path
 #: that always sets a fresh, correct value immediately beforehand -- a span with a
 #: real parent never triggers generate_trace_id() in the first place (see

@@ -19,9 +19,11 @@ third-party decorator, and without monkeypatching Dagster internals.
 > that one use case. This project's own core stays decorator-based; see
 > [Why this exists](#why-this-exists) for why.
 
-![A Jaeger trace showing jaffle_shop_dbt_assets nested into per-model and per-test spans](https://raw.githubusercontent.com/HirofumiTsuda/dagster-otel/main/docs/images/jaeger-trace-dbt.png)
-*A real trace from the included example -- `traced_dbt()` turns one opaque
-`@dbt_assets` step into a real `step → asset → check` tree.*
+![Grafana: run metrics from dagster-prometheus-exporter next to traces from dagster-otel, then a cursor opens one trace and scrolls to its spans](https://raw.githubusercontent.com/HirofumiTsuda/dagster-otel/main/docs/images/combined-demo.gif)
+*One dashboard, two projects: run metrics from
+[dagster-prometheus-exporter](https://github.com/HirofumiTsuda/dagster-prometheus-exporter)
+and traces from this project. Opening a trace shows a dbt run as a `step → asset → check`
+tree. Run it yourself with the [combined demo](#combined-demo-this-project--dagster-prometheus-exporter).*
 
 What you get in your tracing backend:
 
@@ -144,9 +146,10 @@ def my_dbt_assets(context, dbt: DbtCliResource):
 ```
 
 In Jaeger, that's a real `step → asset → check` tree, not one opaque span for the
-whole `dbt build` -- see the screenshot at the top of this README (the real
-jaffle_shop example: 16 spans, 1 step + 3 assets + 12 checks), each with the
-accurate duration dbt itself measured.
+whole `dbt build` -- the real jaffle_shop example below has 16 spans, 1 step + 3
+assets + 12 checks, each with the accurate duration dbt itself measured.
+
+![A Jaeger trace showing jaffle_shop_dbt_assets nested into per-model and per-test spans](https://raw.githubusercontent.com/HirofumiTsuda/dagster-otel/main/docs/images/jaeger-trace-dbt.png)
 
 ### Sensors and schedules
 

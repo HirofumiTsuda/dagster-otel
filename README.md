@@ -19,7 +19,7 @@ third-party decorator, and without monkeypatching Dagster internals.
 > that one use case. This project's own core stays decorator-based; see
 > [Why this exists](#why-this-exists) for why.
 
-![A Jaeger trace showing jaffle_shop_dbt_assets nested into per-model and per-test spans](docs/images/jaeger-trace-dbt.png)
+![A Jaeger trace showing jaffle_shop_dbt_assets nested into per-model and per-test spans](https://raw.githubusercontent.com/HirofumiTsuda/dagster-otel/main/docs/images/jaeger-trace-dbt.png)
 *A real trace from the included example -- `traced_dbt()` turns one opaque
 `@dbt_assets` step into a real `step → asset → check` tree.*
 

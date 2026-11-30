@@ -615,6 +615,21 @@ processors still produces genuinely valid, recording spans with real non-zero
 `span_id`/`trace_id` -- nothing about span creation or cross-process propagation
 changes, only whether anything ever tries to *send* a span anywhere.
 
+`OTEL_SDK_DISABLED=true` goes further than "attach no exporter" (Issue #89). Gating only
+the exporter left everything else running under the spec's own kill switch: recording
+spans, the ancestor-run walk (`get_run_by_id` per ancestor), one SQL read per upstream
+step key, and a run tag written for every step, visible in the UI's Tags panel. A user
+reaches for the switch during an incident, a load test or a cost investigation, exactly
+when they want this library to stop touching things, and the only other way off was
+removing the decorators. So `traced()`, `traced_dbt()`, `traced_sensor()` and
+`traced_schedule()` check `_sdk_disabled()` first and call the wrapped function: no
+`configure()`, no lookups, no `publish_trace_context()`, no span, and no tag on a
+sensor's `RunRequest`s. Spans are skipped too, not only the lookups: the I/O and the
+tags are the costly, side-effecting part, but a disabled SDK is meant to be a no-op, and
+keeping spans would leave a mode that is neither on nor off. The variable is read per
+call, while the generator/coroutine/plain wrapper is still chosen once at decoration
+time, so flipping it never changes what kind of function was returned.
+
 Known, deliberately-not-solved tradeoff: someone running a real OTel Collector as a
 sidecar at the literal default `localhost:4317`, relying on the SDK's own built-in
 default instead of setting the endpoint env var explicitly, now gets silent

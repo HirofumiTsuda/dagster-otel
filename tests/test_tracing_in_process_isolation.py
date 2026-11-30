@@ -9,15 +9,22 @@ the steps in, and that a second run really happens in the same process."""
 
 import dagster as dg
 from opentelemetry import context as otel_context
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanContext
 
 from dagster_otel import traced
+
+
+def _span_context(span: ReadableSpan) -> SpanContext:
+    assert span.context is not None
+    return span.context
 
 
 def _by_name(spans: InMemorySpanExporter) -> dict[str, tuple[int, int | None]]:
     """span name -> (trace_id, parent span_id); a root has parent None."""
     return {
-        s.name: (s.context.trace_id, s.parent.span_id if s.parent else None)
+        s.name: (_span_context(s).trace_id, s.parent.span_id if s.parent else None)
         for s in spans.get_finished_spans()
     }
 
@@ -79,7 +86,7 @@ def test_two_runs_in_one_process_get_their_own_traces(spans: InMemorySpanExporte
     roots = 0
     for s in spans.get_finished_spans():
         assert s.attributes is not None
-        by_run.setdefault(str(s.attributes["dagster.run_id"]), set()).add(s.context.trace_id)
+        by_run.setdefault(str(s.attributes["dagster.run_id"]), set()).add(_span_context(s).trace_id)
         if s.parent is None:
             roots += 1
 
@@ -115,4 +122,4 @@ def test_the_context_current_before_a_step_is_current_again_after_it(
 
 def otel_span_id(spans: InMemorySpanExporter, name: str) -> int:
     (span,) = [s for s in spans.get_finished_spans() if s.name == name]
-    return span.context.span_id
+    return _span_context(span).span_id

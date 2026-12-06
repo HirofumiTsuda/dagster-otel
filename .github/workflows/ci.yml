@@ -36,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v10.3.2
+      - uses: astral-sh/setup-uv@v10.4.0
 
       - run: uv sync --group test
 
@@ -55,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v10.3.2
+      - uses: astral-sh/setup-uv@v10.4.0
 
       - run: uv venv --python 3.10 .venv-floor
       - run: VIRTUAL_ENV=.venv-floor uv pip install -e . "dagster==1.10.*" "pytest>=7"
@@ -67,7 +67,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v10.3.2
+      - uses: astral-sh/setup-uv@v10.4.0
 
       # Not part of a dependency group (unlike mypy/pyright below): matches
       # dagster-prometheus-exporter's own pattern of pinning ruff by version string

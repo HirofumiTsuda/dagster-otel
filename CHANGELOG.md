@@ -4,6 +4,24 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.0](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.7.0) - 2026-12-08
+
+### Added
+
+- **`traced_executor()`: one span for the whole run, with every step under it** ([#136](https://github.com/HirofumiTsuda/dagster-otel/issues/136)). Wrap your executor, `Definitions(executor=traced_executor(multiprocess_executor))`, and each run gets a root span that every `@traced()` step is a child of. A step's dependencies become `Link`s instead of parents, so a run with several roots or a fan-in reads the same as any other, and on `k8s_job_executor` the time before a step's Pod starts shows up as the gap between the run span and the step. The span is named `run <job name>`; a run of the implicit asset job (`__ASSET_JOB`) is named after its assets. It is a child of the external trace context if the run was seeded with one (`EXTERNAL_TRACE_CONTEXT_TAG_KEY`, which `traced_sensor()` and `traced_schedule()` also write), and a retry-from-failure run links back to the run it retried. Nothing changes unless you wrap the executor.
+- **Under `traced_executor()`, a step writes no run tags** ([#138](https://github.com/HirofumiTsuda/dagster-otel/issues/138)). Its own `span_id`, its parent and the `Link`s to its upstream steps and to its previous attempt are all derived from the run id, the step key and the attempt, so there is no per-step tag write or run-storage read, and none of the races that came with them. After a retry-from-failure, the attempt of an upstream step that ran in a parent run is read from that run's event log, because Dagster does not hand it down.
+
+### Known limits of `traced_executor()`
+
+- The run span is emitted by the run worker, so that process needs the same `OTEL_*` settings the steps have. Under `K8sRunLauncher`, that includes the run pod's environment.
+- If the run worker itself dies (OOM, node loss) the run span is never exported. A step Pod dying is fine: the run worker sees it and ends the span as an error.
+- `execute_in_process()` ignores the job's executor, so it emits no run span.
+- A `Link` to an upstream step that is not `@traced()` points at a span that does not exist ([#141](https://github.com/HirofumiTsuda/dagster-otel/issues/141)).
+
+### Changed
+
+- The README, the jaffle_shop example and every screenshot, plus the demo GIF, now show the run span on top of a trace ([#142](https://github.com/HirofumiTsuda/dagster-otel/pull/142)). The example wraps its executor in `traced_executor()`.
+
 ## [0.6.1](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.6.1) - 2026-11-30
 
 ### Changed

@@ -1789,9 +1789,9 @@ What it decided, and what it found along the way:
   process was launched, so a tag added afterwards is missing. `_read_run_tag` reads the
   database, as it already did for #80, and works, but the definition check needs no write
   at all.)
-- **Step contexts are still published to run tags**, for the `Link`s to upstream steps
-  and to the previous attempt of a retried step. Only the parent no longer needs them.
-  Removing that needs step span_ids derivable from `(run_id, step_key, attempt)`.
+- **Step contexts are not published to run tags in this mode** (Issue #138, below): the
+  Links to upstream steps and to a retried step's previous attempt are built from
+  derived ids too.
 - **The run worker needs the exporter settings too.** On the first `kind` run the run
   span was missing from Jaeger while the steps' spans were there, because only the step
   pods had `OTEL_*` set (through `run_config.yaml`); the runner pod had none.
@@ -1800,6 +1800,59 @@ What it decided, and what it found along the way:
   and the whole run share its `trace_id`.
 - **If the run worker dies** (OOM, node loss) the span is never ended or exported. Step
   pod failures are fine: the run worker sees them and ends the span as an error.
+
+## Step span_ids derived from the run (Issue #138, 2026-12-08)
+
+Under `traced_executor()` a step's parent was already derived (the run span's id comes
+from the run_id), but every step still wrote its own trace context to a run tag
+(`dagster_otel/trace_context/<step_key>`), because two `Link`s read it: from a step to
+its upstream steps, and from a retried step to its previous attempt. That kept one tag
+write and one run-storage read per step, and the class of problem behind #80 and #90.
+
+Now a step span's `span_id` is derived from `(run_id, step_key, attempt)`
+(`_step_span_id`), and forced onto the one span being created through
+`DeterministicRunIdGenerator`, as the run span's is. A Link is a `SpanContext` built
+from the same derivation, so nothing has to be published for it to find its target. In
+this mode a step writes no tag at all (checked on a real run: the run's tags have no
+`dagster_otel/trace_context/*`).
+
+What a step needs to know, and where it gets it (dagster 1.13.22; `previous_retry_attempts`
+and `parent_state` are in `KnownExecutionState`, reached through
+`context.get_step_execution_context().get_known_state()`):
+
+- **Its own previous attempt**: `retry_number - 1`. Nothing to look up.
+- **An upstream step's attempt, within this run**: `previous_retry_attempts[upstream]`
+  is the attempt that finished (a step that needed three attempts reads `2`).
+- **An upstream that was not re-run, after a retry-from-failure**: it ran in a parent
+  run. `parent_state` is a chain of `(run_id, the outputs that run produced)`, one link
+  per ancestor, each holding only that run's *own* outputs (checked over two
+  retries-from-failure: the third run sees `[run 2: b] -> [run 1: a]`). The first link
+  holding the upstream's output names the run. Which run executed an upstream is
+  therefore known without reading anything, but **the new run does not inherit the
+  parent's attempt counts** (`previous_retry_attempts` is empty), so the attempt of an
+  upstream that was retried in the parent run is read from that run's event log: the
+  number of `STEP_UP_FOR_RETRY` events for the step. A step whose upstreams all ran in
+  this run reads nothing.
+- A step is "run here" if its key is in the execution plan's `step_keys_to_execute`, not
+  merely because its output is missing from the parent's: a step selected again in a
+  re-execution is both.
+
+The tests check the Link targets against the spans actually exported for the parent run
+(a retried upstream, one hop and two hops of retry-from-failure), and breaking the event
+log count or the chain walk makes them fail. On a real multiprocess run with Jaeger (each
+step its own subprocess) every Link resolved, and `merge` linked to the third attempt of
+a step that needed three.
+
+Costs, accepted:
+
+- **A Link to an upstream that is not `@traced()` points at a span that does not exist.**
+  Before, only an upstream that had published a context got a Link, so an untraced one
+  left none. Nothing can tell from the id alone.
+- **`publish_trace_context()` is unchanged** and still writes its tag when called by hand;
+  only the automatic call from `@traced()` is skipped, and only under `traced_executor()`.
+  Without it, the tags are still how a step finds its parent.
+- The external-trace-context tag (`EXTERNAL_TRACE_CONTEXT_TAG_KEY`) is still read by
+  every step: it is set by the caller, not written here.
 
 ## License
 

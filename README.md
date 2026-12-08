@@ -152,6 +152,9 @@ step's. The run span is a child of the external trace context if the run has one
 [Nest a run under an external trace](#nest-a-run-under-an-external-trace)), and a retry
 run links back to the run it retried.
 
+- **No run tags are written.** In this mode a step publishes nothing: its own span id,
+  its parent and its Links are all derived from the run id, the step key and the attempt.
+  A Link to an upstream step that is not `@traced()` points at a span that does not exist.
 - **It runs in the run worker**, so that process needs the same `OTEL_*` settings the
   steps have. With `K8sRunLauncher`, that means the run pod's environment, not only the
   step pods'.

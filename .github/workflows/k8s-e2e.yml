@@ -222,6 +222,22 @@ jobs:
 
           kill "$PORT_FORWARD_PID" 2>/dev/null || true
 
+      # Issue #138: under traced_executor() a step publishes no trace context to the run's
+      # tags (its Links are built from derived ids). The plain job above still does, one
+      # per step, which is also what shows this query is looking at the right thing.
+      - name: Assert the run-span run wrote no trace context tags
+        run: |
+          COUNTS=$(kubectl exec deploy/postgres -- psql -U dagster -d dagster -At -F ' ' -c "
+            SELECT r.pipeline_name, count(t.key)
+            FROM runs r LEFT JOIN run_tags t
+              ON t.run_id = r.run_id AND t.key LIKE 'dagster_otel/trace_context/%'
+            GROUP BY r.pipeline_name")
+          echo "$COUNTS"
+          echo "$COUNTS" | grep -qx 'k8s_e2e_job 5' \
+            || { echo "::error::expected 5 trace context tags on the plain job's run"; exit 1; }
+          echo "$COUNTS" | grep -qx 'k8s_e2e_run_span_job 0' \
+            || { echo "::error::the run-span run published trace context tags"; exit 1; }
+
       - name: Dump pod state for debugging
         if: failure()
         run: |

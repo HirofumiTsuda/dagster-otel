@@ -72,8 +72,20 @@ from dagster_otel._propagation import (
     find_upstream_trace_contexts,
     publish_trace_context,
 )
-from dagster_otel._run_span import run_span_context, run_span_enabled
-from dagster_otel._setup import _current_run_id, _sdk_disabled, configure, get_tracer
+from dagster_otel._run_span import (
+    run_span_context,
+    run_span_enabled,
+    step_span_context,
+    upstream_step_span_contexts,
+)
+from dagster_otel._setup import (
+    _current_run_id,
+    _forced_span_id,
+    _sdk_disabled,
+    _step_span_id,
+    configure,
+    get_tracer,
+)
 from dagster_otel._types import ExecutionContext
 
 P = ParamSpec("P")
@@ -173,54 +185,76 @@ def _open_span(context: ExecutionContext, name: str | None) -> Generator[None, N
     # this span's actual parent, any rest become Links -- fan-in (e.g. a merge step
     # depending on two independent roots) is then visible as extra Links on the span
     # rather than silently collapsing onto whichever upstream happened to be found.
-    upstream_contexts = find_upstream_trace_contexts(context, runs)
-    if run_span_enabled(context):
-        # Issue #136: the run has a run-level root span (`traced_executor()`), so every
-        # step is its child -- however many roots or upstreams it has -- and its real
-        # dependencies are Links. The parent's span_id comes from the run_id, so nothing
-        # another step published is needed to find it. The trace_id is the external
-        # caller's if the run was seeded with one (the run span is its child), else the
-        # run_id-derived one.
+    run_span_mode = run_span_enabled(context)
+    span_id: int | None = None
+    if run_span_mode:
+        # Issue #136/#138: the run has a run-level root span (`traced_executor()`), so
+        # every step is its child -- however many roots or upstreams it has -- and its
+        # real dependencies are Links. Every id here is derived from the run and the
+        # step key, so none of it is read from anything another step published (and this
+        # step publishes nothing, below). The trace_id is the external caller's if the
+        # run was seeded with one (the run span is its child), else the run_id-derived
+        # one.
         external_carrier = find_external_trace_context(context, runs)
         external = carrier_to_span_context(external_carrier) if external_carrier else None
         run_span = trace.NonRecordingSpan(run_span_context(context.run.run_id, external))
         otel_context.attach(trace.set_span_in_context(run_span))
-        links = [Link(carrier_to_span_context(c)) for c in upstream_contexts]
-    elif upstream_contexts:
-        primary_context, *secondary_contexts = upstream_contexts
-        _activate_trace_context(primary_context)
-        links = [Link(carrier_to_span_context(c)) for c in secondary_contexts]
+        link_contexts = upstream_step_span_contexts(context, external)
+        # An op-level `RetryPolicy` retry also links to the attempt before it.
+        if context.retry_number > 0:
+            link_contexts.append(
+                step_span_context(
+                    context.run.run_id,
+                    _own_step_key(context),
+                    context.retry_number - 1,
+                    external,
+                )
+            )
+        links = [Link(c) for c in link_contexts]
+        span_id = _step_span_id(context.run.run_id, _own_step_key(context), context.retry_number)
     else:
-        # No real parent found -- a genuine root, or every direct upstream is
-        # untraced (see _propagation.py's "Residual limitation"). Issue #13: an
-        # external caller (CI/CD, a scheduler, another OTel-instrumented system) may
-        # have seeded this whole run to nest under its own trace -- checked before
-        # falling all the way back to the deterministic run_id seed, so every root
-        # step in the run activates the *same* real external parent when one was
-        # provided, the same way every root currently activates the same synthetic
-        # seed when one wasn't. Don't fall through to a fresh, randomly-generated
-        # trace_id in either case -- that's what caused the confirmed multi-root
-        # collision (see _propagation.py module docstring): every step with no real
-        # parent derives the *same* trace_id (external or deterministic-seeded)
-        # instead, so independent branches still end up in one trace together.
-        external_context = find_external_trace_context(context, runs)
-        if external_context is not None:
-            _activate_trace_context(external_context)
+        # Every real, direct upstream dependency that has itself published a trace
+        # context (see _propagation.py's module docstring for why "real dependency",
+        # not "nearest enclosing subgraph"). Ordered deterministically: the first becomes
+        # this span's actual parent, any rest become Links -- fan-in (e.g. a merge step
+        # depending on two independent roots) is then visible as extra Links on the span
+        # rather than silently collapsing onto whichever upstream happened to be found.
+        upstream_contexts = find_upstream_trace_contexts(context, runs)
+        if upstream_contexts:
+            primary_context, *secondary_contexts = upstream_contexts
+            _activate_trace_context(primary_context)
+            links = [Link(carrier_to_span_context(c)) for c in secondary_contexts]
         else:
-            _seed_run_root_context(context)
-        links = []
+            # No real parent found -- a genuine root, or every direct upstream is
+            # untraced (see _propagation.py's "Residual limitation"). Issue #13: an
+            # external caller (CI/CD, a scheduler, another OTel-instrumented system) may
+            # have seeded this whole run to nest under its own trace -- checked before
+            # falling all the way back to the deterministic run_id seed, so every root
+            # step in the run activates the *same* real external parent when one was
+            # provided, the same way every root currently activates the same synthetic
+            # seed when one wasn't. Don't fall through to a fresh, randomly-generated
+            # trace_id in either case -- that's what caused the confirmed multi-root
+            # collision (see _propagation.py module docstring): every step with no real
+            # parent derives the *same* trace_id (external or deterministic-seeded)
+            # instead, so independent branches still end up in one trace together.
+            external_context = find_external_trace_context(context, runs)
+            if external_context is not None:
+                _activate_trace_context(external_context)
+            else:
+                _seed_run_root_context(context)
+            links = []
 
-    # Issue #14: an op-level RetryPolicy retry re-executes the same step as a fresh
-    # process/span, with no relationship to the failed (or otherwise-retried)
-    # previous attempt otherwise -- confirmed against a real retry: two genuinely
-    # unrelated sibling spans, distinguishable only by the dagster.retry_number
-    # attribute (see #9), not by trace structure. This doesn't change who the real
-    # parent is (still the step's actual upstream dependency, or the deterministic
-    # root seed) -- it adds a Link to the previous attempt alongside that, the same
-    # primitive already used for fan-in.
-    previous_attempt_context = find_previous_attempt_context(context, runs)
-    if previous_attempt_context is not None:
-        links = [*links, Link(carrier_to_span_context(previous_attempt_context))]
+        # Issue #14: an op-level RetryPolicy retry re-executes the same step as a fresh
+        # process/span, with no relationship to the failed (or otherwise-retried)
+        # previous attempt otherwise -- confirmed against a real retry: two genuinely
+        # unrelated sibling spans, distinguishable only by the dagster.retry_number
+        # attribute (see #9), not by trace structure. This doesn't change who the real
+        # parent is (still the step's actual upstream dependency, or the deterministic
+        # root seed) -- it adds a Link to the previous attempt alongside that, the same
+        # primitive already used for fan-in.
+        previous_attempt_context = find_previous_attempt_context(context, runs)
+        if previous_attempt_context is not None:
+            links = [*links, Link(carrier_to_span_context(previous_attempt_context))]
 
     log_filter = TraceContextFilter()
     # context.log alone misses log lines integrations emit on their own behalf --
@@ -243,7 +277,15 @@ def _open_span(context: ExecutionContext, name: str | None) -> Generator[None, N
     # log lines with the wrong span while both are active.
     dagster_builtin_log = get_dagster_logger()
 
-    with get_tracer("dagster_otel").start_as_current_span(name, links=links) as span:
+    # `start_as_current_span` is `start_span` + `use_span`; split here so the span_id of a
+    # run-span-mode step can be forced onto the one span being created.
+    span_id_token = _forced_span_id.set(span_id) if span_id is not None else None
+    try:
+        span = get_tracer("dagster_otel").start_span(name, links=links)
+    finally:
+        if span_id_token is not None:
+            _forced_span_id.reset(span_id_token)
+    with trace.use_span(span, end_on_exit=True):
         # Dagster context as span attributes (Issue #9) -- confirmed via a real
         # Jaeger span (2026-09-15) that nothing here was previously attached: every
         # attribute on a span was either OTel SDK boilerplate (otel.scope.name,
@@ -306,7 +348,11 @@ def _open_span(context: ExecutionContext, name: str | None) -> Generator[None, N
         # with no real parent still ends up as the (deterministic-seed) root of the
         # trace -- it just gets there via _seed_run_root_context above rather than a
         # special case here.
-        publish_trace_context(context)
+        #
+        # Not in run-span mode (Issue #138): nothing reads it there, since a step's links
+        # and parent are derived from ids.
+        if not run_span_mode:
+            publish_trace_context(context)
         context.log.addFilter(log_filter)
         dagster_builtin_log.addFilter(log_filter)
         try:

@@ -49,17 +49,32 @@ _current_run_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 
-#: Prototype (Issue #136): set around the run span's own `start_span` call so the
-#: generator hands out the run-derived span_id for that one span.
-_current_run_span_id: contextvars.ContextVar[int | None] = contextvars.ContextVar(
-    "dagster_otel_current_run_span_id", default=None
+#: Issue #136/#138: set around the one `start_span` call of a span whose span_id is
+#: derived rather than random (the run span, a step span), so the generator hands out
+#: that id for exactly that span. Reset straight after.
+_forced_span_id: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "dagster_otel_forced_span_id", default=None
 )
 
 
+def _derived_span_id(*parts: str) -> int:
+    """A 64-bit span_id derived from `parts` (never 0, which is invalid). The parts are
+    joined with NUL, which cannot occur in a run_id or a step key, so different parts
+    cannot join to the same string."""
+    digest = hashlib.sha256("\0".join(parts).encode()).digest()
+    return int.from_bytes(digest[:8], "big") or 1
+
+
 def _span_id_from_run_id(run_id: str) -> int:
-    """Deterministic 64-bit span_id for a run's root span (never 0, which is invalid)."""
-    value = int.from_bytes(hashlib.sha256(b"span:" + run_id.encode()).digest()[:8], "big")
-    return value or 1
+    """Deterministic span_id for a run's root span."""
+    return _derived_span_id("run", run_id)
+
+
+def _step_span_id(run_id: str, step_key: str, attempt: int) -> int:
+    """Deterministic span_id for one attempt of one step of a run (Issue #138): what lets
+    a step build a `Link` to another step's span without that step having published
+    anything."""
+    return _derived_span_id("step", run_id, step_key, str(attempt))
 
 
 def _trace_id_from_run_id(run_id: str) -> int:
@@ -111,7 +126,7 @@ class DeterministicRunIdGenerator(IdGenerator):
         self._random = RandomIdGenerator()
 
     def generate_span_id(self) -> int:
-        forced = _current_run_span_id.get()
+        forced = _forced_span_id.get()
         if forced is not None:
             return forced
         return self._random.generate_span_id()

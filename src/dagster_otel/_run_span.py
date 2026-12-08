@@ -8,10 +8,12 @@ it, instead of under its upstream step: multiple roots and fan-in need no specia
 handling, and a step's dependencies are `Link`s to its upstream steps.
 
 The run span's `span_id` is derived from the run_id, the same way the `trace_id`
-already is. A step therefore knows its parent without reading anything another step
-published, and without a run tag marking the run as opted in: it just looks at its own
-job's executor (every process of a run imports the same job definition), which is a
-`_TracedExecutorDefinition` when the run span is on.
+already is, and a step's own `span_id` from `(run_id, step_key, attempt)` (Issue #138).
+A step therefore knows its parent, and the target of every `Link`, without reading
+anything another step published, and publishes nothing itself. It needs no run tag
+marking the run as opted in either: it looks at its own job's executor (every process
+of a run imports the same job definition), which is a `_TracedExecutorDefinition` when
+the run span is on.
 
 If the run was seeded with an external trace context (`EXTERNAL_TRACE_CONTEXT_TAG_KEY`,
 which `traced_sensor()`/`traced_schedule()` also write for the runs they launch), the
@@ -36,14 +38,16 @@ from opentelemetry.trace import Link, SpanContext, Status, StatusCode, TraceFlag
 
 from dagster_otel._propagation import (
     _find_external_carrier,
+    _upstream_step_keys,
     _walk_ancestor_runs,
     carrier_to_span_context,
 )
 from dagster_otel._setup import (
     _current_run_id,
-    _current_run_span_id,
+    _forced_span_id,
     _sdk_disabled,
     _span_id_from_run_id,
+    _step_span_id,
     _trace_id_from_run_id,
     configure,
     get_tracer,
@@ -84,6 +88,63 @@ def run_span_enabled(context: ExecutionContext) -> bool:
     so no run tag has to carry it to the step."""
     job_def = getattr(context, "job_def", None)
     return isinstance(getattr(job_def, "executor_def", None), _TracedExecutorDefinition)
+
+
+def step_span_context(
+    run_id: str, step_key: str, attempt: int, external: SpanContext | None = None
+) -> SpanContext:
+    """The context of one attempt of one step, built from ids alone (Issue #138). It is
+    what a `Link` to that step points at, and what the step's own span is created with:
+    both come from the same derivation, so nothing has to be published for the link to
+    find its target."""
+    return SpanContext(
+        trace_id=run_span_context(run_id, external).trace_id,
+        span_id=_step_span_id(run_id, step_key, attempt),
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+    )
+
+
+def _attempts_in_run(instance: Any, run_id: str, step_key: str) -> int:
+    """How many attempts of `step_key` preceded the last one in `run_id`: the number of
+    times it was sent up for retry. That is the last attempt's `retry_number`, which
+    `KnownExecutionState` has only for the run in progress, not for a parent run."""
+    events = instance.all_logs(run_id, of_type=DagsterEventType.STEP_UP_FOR_RETRY)
+    return sum(1 for event in events if event.step_key == step_key)
+
+
+def upstream_step_span_contexts(
+    context: ExecutionContext, external: SpanContext | None
+) -> list[SpanContext]:
+    """The span of the attempt that finished each step this one depends on, sorted by
+    step key so the Links come out in a stable order. None are looked up in anything
+    another step wrote.
+
+    Within this run, the upstream's last attempt is the number of attempts that
+    preceded it, which Dagster hands every step (`previous_retry_attempts`). After a
+    retry-from-failure, an upstream that was not re-run belongs to a parent run:
+    `parent_state` is a chain of (run_id, the outputs that run produced), and the first
+    one holding the upstream's output names the run. That run's attempt count is not
+    handed down, so it is read from that run's event log.
+    """
+    step_context = context.get_step_execution_context()
+    known_state = step_context.get_known_state()
+    retry_state = known_state.get_retry_state()
+    executed_here = set(step_context.execution_plan.step_keys_to_execute)
+    contexts = []
+    for key in sorted(_upstream_step_keys(context)):
+        run_id, attempt = context.run.run_id, retry_state.get_attempt_count(key)
+        if key not in executed_here:
+            # `PastExecutionState.parent_state` is typed `object` (no cycles in a NamedTuple).
+            past: Any = known_state.parent_state
+            while past is not None:
+                if any(handle.step_key == key for handle in past.produced_outputs):
+                    run_id = past.run_id
+                    attempt = _attempts_in_run(context.instance, run_id, key)
+                    break
+                past = past.parent_state
+        contexts.append(step_span_context(run_id, key, attempt, external))
+    return contexts
 
 
 def _span_name_and_attributes(run: Any) -> tuple[str, dict[str, str]]:
@@ -144,7 +205,7 @@ class _TracedExecutor(Executor):
         started_at = record.start_time if record is not None else None
 
         run_id_token = _current_run_id.set(run.run_id)
-        span_id_token = _current_run_span_id.set(_span_id_from_run_id(run.run_id))
+        span_id_token = _forced_span_id.set(_span_id_from_run_id(run.run_id))
         try:
             span = get_tracer("dagster_otel").start_span(
                 name,
@@ -154,7 +215,7 @@ class _TracedExecutor(Executor):
                 start_time=int(started_at * 1e9) if started_at is not None else None,
             )
         finally:
-            _current_run_span_id.reset(span_id_token)
+            _forced_span_id.reset(span_id_token)
             _current_run_id.reset(run_id_token)
 
         step_failed = False

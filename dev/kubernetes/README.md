@@ -34,6 +34,9 @@ kubectl logs -f dagster-runner   # wait for RUN_SUCCESS
 # Confirm each step ran as its own separate Job/pod, not just a separate process:
 kubectl get pods   # expect 5 "dagster-step-<hash>" pods, all Completed
 
+# The same graph with a run-level root span (Issue #136):
+kubectl apply -f dev/kubernetes/runner-pod-run-span.yaml
+
 # View traces:
 kubectl port-forward svc/jaeger 16686:16686
 # then open http://localhost:16686, service "k8s_e2e_test"
@@ -76,3 +79,7 @@ Teardown: `kind delete cluster --name dagster-otel-e2e`.
   read pod status/logs), and the storage `PersistentVolumeClaim`.
 - `runner-pod.yaml` -- the pod that actually runs `dagster job execute`; every op's
   compute itself happens in a separate step pod the executor launches, not here.
+- `runner-pod-run-span.yaml` -- the same, for `k8s_e2e_run_span_job` (Issue #136): the
+  graph again under `traced_executor(k8s_job_executor)`, so the trace is a run span with
+  the 5 steps under it. This pod is the run worker, which emits the run span, so unlike
+  `runner-pod.yaml` it has the `OTEL_*` variables itself.

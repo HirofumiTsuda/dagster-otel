@@ -1755,6 +1755,52 @@ never appears.
 CI now has a `test-dagster-floor` job running the full suite against `dagster==1.10.*`
 on Python 3.10, so the floor can't silently drift again.
 
+## Run-level root span: `traced_executor()` (Issue #136, 2026-12-08)
+
+A step used to nest under its upstream step, with trace context handed over through
+run tags. Multiple roots and fan-in have no single natural parent that way (handled
+with the run_id-derived `trace_id` and `Link`s), and a run had no span of its own.
+Airflow parents every task under the DAG run span instead. Dagster has no scheduler
+that owns every run, but the run worker (the process, or the pod, that runs the
+executor) does live for the whole run, whichever way it was started. The only way to
+run our code in it is the executor, so `traced_executor(executor_def)` wraps one.
+
+Verified against dagster 1.13.22 (and the suite on 1.10.21):
+
+- **multiprocess**: the run span plus 3 steps in separate subprocesses, all parented
+  under the run span; fan-in is `FOLLOWS_FROM` Links. A failed step marks the run span
+  and the step `ERROR`. `Definitions(executor=...)` and a per-job `executor_def` both
+  work. An asset materialization (`dagster asset materialize`) gets the same shape.
+- **`k8s_job_executor`** on `kind` (`dev/kubernetes/`): 5 steps in 5 pods, one run span
+  (8.4 s) over them, the first step starting 2.9 s in -- the pod start-up shows up as
+  the gap (Issue #135).
+- **`execute_in_process()`** ignores the job's executor, so no run span. Accepted.
+
+What it decided, and what it found along the way:
+
+- **The run span's `span_id` is derived from the run_id** (`_span_id_from_run_id`), as
+  the `trace_id` already is, so a step knows its parent without reading anything
+  another step published. It is forced onto the one span the executor starts through
+  `DeterministicRunIdGenerator`.
+- **No run tag says "this run has a run span".** A step looks at its own job's
+  `executor_def` -- every process of a run imports the same job definition -- and a
+  `_TracedExecutorDefinition` means yes. (A first attempt had the executor write a tag.
+  A step cannot read it from `context.run.tags`: that is the run as it was when the step
+  process was launched, so a tag added afterwards is missing. `_read_run_tag` reads the
+  database, as it already did for #80, and works, but the definition check needs no write
+  at all.)
+- **Step contexts are still published to run tags**, for the `Link`s to upstream steps
+  and to the previous attempt of a retried step. Only the parent no longer needs them.
+  Removing that needs step span_ids derivable from `(run_id, step_key, attempt)`.
+- **The run worker needs the exporter settings too.** On the first `kind` run the run
+  span was missing from Jaeger while the steps' spans were there, because only the step
+  pods had `OTEL_*` set (through `run_config.yaml`); the runner pod had none.
+- **External context** (`EXTERNAL_TRACE_CONTEXT_TAG_KEY`, also written for runs a
+  `traced_sensor()`/`traced_schedule()` tick launches) makes the run span a child of it
+  and the whole run share its `trace_id`.
+- **If the run worker dies** (OOM, node loss) the span is never ended or exported. Step
+  pod failures are fine: the run worker sees them and ends the span as an error.
+
 ## License
 
 MIT -- matches [dagster-prometheus-exporter](https://github.com/HirofumiTsuda/dagster-prometheus-exporter)

@@ -49,6 +49,19 @@ _current_run_id: contextvars.ContextVar[str | None] = contextvars.ContextVar(
 )
 
 
+#: Prototype (Issue #136): set around the run span's own `start_span` call so the
+#: generator hands out the run-derived span_id for that one span.
+_current_run_span_id: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "dagster_otel_current_run_span_id", default=None
+)
+
+
+def _span_id_from_run_id(run_id: str) -> int:
+    """Deterministic 64-bit span_id for a run's root span (never 0, which is invalid)."""
+    value = int.from_bytes(hashlib.sha256(b"span:" + run_id.encode()).digest()[:8], "big")
+    return value or 1
+
+
 def _trace_id_from_run_id(run_id: str) -> int:
     """Deterministically derive a 128-bit OTel trace_id from a Dagster run_id.
 
@@ -98,6 +111,9 @@ class DeterministicRunIdGenerator(IdGenerator):
         self._random = RandomIdGenerator()
 
     def generate_span_id(self) -> int:
+        forced = _current_run_span_id.get()
+        if forced is not None:
+            return forced
         return self._random.generate_span_id()
 
     def generate_trace_id(self) -> int:

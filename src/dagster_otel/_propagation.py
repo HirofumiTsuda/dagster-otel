@@ -122,10 +122,15 @@ def _ancestor_runs(context: ExecutionContext) -> list[DagsterRun]:
     `parent_run_id`, then discarded it, leaving every caller to fetch the same runs
     again to read `.tags`).
     """
+    return _walk_ancestor_runs(context.instance, context.run.run_id)
+
+
+def _walk_ancestor_runs(instance: DagsterInstance, run_id: str | None) -> list[DagsterRun]:
+    """`_ancestor_runs` without needing a step context -- `_run_span.py`'s executor
+    wrapper runs in the run worker, before any step context exists."""
     runs: list[DagsterRun] = []
-    run_id: str | None = context.run.run_id
     while run_id is not None:
-        run = context.instance.get_run_by_id(run_id)
+        run = instance.get_run_by_id(run_id)
         if run is None:
             break
         runs.append(run)
@@ -350,8 +355,15 @@ def find_external_trace_context(
     """
     if runs is None:
         runs = _ancestor_runs(context)
+    return _find_external_carrier(context.instance, runs)
+
+
+def _find_external_carrier(
+    instance: DagsterInstance, runs: Sequence[DagsterRun]
+) -> dict[str, str] | None:
+    """`find_external_trace_context`'s lookup, given the run chain directly."""
     for run in runs:
-        tag_value = _read_run_tag(context.instance, run, EXTERNAL_TRACE_CONTEXT_TAG_KEY)
+        tag_value = _read_run_tag(instance, run, EXTERNAL_TRACE_CONTEXT_TAG_KEY)
         if (
             tag_value is not None
             and (carrier := _parse_carrier(tag_value, EXTERNAL_TRACE_CONTEXT_TAG_KEY)) is not None

@@ -4,7 +4,7 @@
 from dagster import Definitions, OpExecutionContext, job, op
 from dagster_k8s import k8s_job_executor
 
-from dagster_otel import traced
+from dagster_otel import traced, traced_executor
 
 
 @op
@@ -38,8 +38,7 @@ def merge_op(context: OpExecutionContext, a: str, b: str) -> str:
     return f"{a}+{b}"
 
 
-@job(executor_def=k8s_job_executor)
-def k8s_e2e_job():
+def _wire() -> None:
     a = root_a()
     b = root_b()
     child_a(a)
@@ -47,4 +46,15 @@ def k8s_e2e_job():
     merge_op(a, b)
 
 
-defs = Definitions(jobs=[k8s_e2e_job])
+@job(executor_def=k8s_job_executor)
+def k8s_e2e_job():
+    _wire()
+
+
+# Issue #136: the same graph, with a run-level root span (every step its child).
+@job(executor_def=traced_executor(k8s_job_executor))
+def k8s_e2e_run_span_job():
+    _wire()
+
+
+defs = Definitions(jobs=[k8s_e2e_job, k8s_e2e_run_span_job])

@@ -144,12 +144,92 @@ jobs:
 
           kill "$PORT_FORWARD_PID" 2>/dev/null || true
 
+      # Issue #136: the same graph under traced_executor(), which gives the run a
+      # root span of its own and parents every step under it. Run after the checks
+      # above so their "exactly 5 step pods" / "newest trace" assumptions still hold.
+      - name: Run the same graph under traced_executor
+        run: |
+          kubectl apply -f dev/kubernetes/runner-pod-run-span.yaml
+          kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/dagster-runner-run-span --timeout=120s
+
+      - name: Assert the run-span trace shape in Jaeger
+        run: |
+          kubectl port-forward svc/jaeger 16686:16686 &
+          PORT_FORWARD_PID=$!
+          for i in $(seq 1 15); do
+            curl -sf http://localhost:16686 > /dev/null && break
+            sleep 1
+          done
+
+          # Verified shape (Issue #136): one run span, no parent; every step -- roots,
+          # children and the fan-in alike -- CHILD_OF it; dependencies are
+          # FOLLOWS_FROM Links to the upstream steps.
+          python3 <<'PYEOF'
+          import json
+          import sys
+          import time
+          import urllib.request
+
+          RUN = "run k8s_e2e_run_span_job"
+          expected = {
+              RUN: frozenset(),
+              "root_a": frozenset({("CHILD_OF", RUN)}),
+              "root_b": frozenset({("CHILD_OF", RUN)}),
+              "child_a": frozenset({("CHILD_OF", RUN), ("FOLLOWS_FROM", "root_a")}),
+              "child_b": frozenset({("CHILD_OF", RUN), ("FOLLOWS_FROM", "root_b")}),
+              "merge_op": frozenset(
+                  {("CHILD_OF", RUN), ("FOLLOWS_FROM", "root_a"), ("FOLLOWS_FROM", "root_b")}
+              ),
+          }
+
+          trace = None
+          for _ in range(30):
+              with urllib.request.urlopen(
+                  "http://localhost:16686/api/traces?service=k8s_e2e_test&limit=10"
+              ) as resp:
+                  data = json.load(resp)
+              for candidate in data["data"]:
+                  if {s["operationName"] for s in candidate["spans"]} == set(expected):
+                      trace = candidate
+                      break
+              if trace:
+                  break
+              time.sleep(2)
+          else:
+              seen = [sorted(s["operationName"] for s in t["spans"]) for t in data["data"]]
+              sys.exit(f"::error::never saw the run span plus 5 steps in one trace (saw: {seen})")
+
+          spans = {s["spanID"]: s for s in trace["spans"]}
+          by_name = {s["operationName"]: s for s in trace["spans"]}
+          failures = []
+          for name, want in expected.items():
+              got = frozenset(
+                  (ref["refType"], spans[ref["spanID"]]["operationName"])
+                  for ref in by_name[name].get("references", [])
+              )
+              if got != want:
+                  failures.append(f"{name}: expected {sorted(want)}, got {sorted(got)}")
+
+          if failures:
+              sys.exit("::error::run-span trace shape mismatch:\n" + "\n".join(failures))
+
+          print("run-span trace shape verified:")
+          for name in expected:
+              refs = by_name[name].get("references", [])
+              desc = ", ".join(f"{r['refType']}->{spans[r['spanID']]['operationName']}" for r in refs) or "no parent"
+              print(f"  {name}: {desc}")
+          PYEOF
+
+          kill "$PORT_FORWARD_PID" 2>/dev/null || true
+
       - name: Dump pod state for debugging
         if: failure()
         run: |
           kubectl get pods -o wide
           echo "--- dagster-runner ---"
           kubectl logs dagster-runner --tail=200 || true
+          echo "--- dagster-runner-run-span ---"
+          kubectl logs dagster-runner-run-span --tail=200 || true
           for pod in $(kubectl get pods -o name | grep dagster-step); do
             echo "--- $pod ---"
             kubectl logs "$pod" --tail=100 || true

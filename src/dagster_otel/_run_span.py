@@ -233,6 +233,24 @@ _STEP_EVENT_TYPES = {
 }
 
 
+def _asset_keys_of_graph(asset_layer: Any, name: str) -> list[str]:
+    """The asset keys of the `@graph_asset` named `name`, if it is one. `AssetLayer` maps
+    the graph's own node to its `AssetsDefinition` from 1.11 on (`get_assets_def_for_node`);
+    before, only the nodes inside it are mapped (`assets_defs_by_node_handle`). The keys
+    are a nicety on the span, never worth a failed run."""
+    try:
+        lookup = getattr(asset_layer, "get_assets_def_for_node", None)
+        if lookup is not None:
+            assets_defs = [lookup(NodeHandle(name, None))]
+        else:
+            by_handle = getattr(asset_layer, "assets_defs_by_node_handle", {})
+            assets_defs = [d for h, d in by_handle.items() if h.path[0] == name]
+        return sorted({k.to_user_string() for d in assets_defs if d is not None for k in d.keys})
+    except Exception:  # noqa: BLE001
+        logger.debug("could not look up the asset keys of graph %s", name, exc_info=True)
+        return []
+
+
 def _emit_graph_spans(
     instance: Any, job_def: Any, run_id: str, external: SpanContext | None
 ) -> None:
@@ -248,9 +266,9 @@ def _emit_graph_spans(
     graphs: dict[GraphInstance, dict[str, Any]] = {}
     for entry in instance.all_logs(run_id, of_type=_STEP_EVENT_TYPES):
         event = entry.dagster_event
-        handle = event.step_handle if event is not None else None
-        if handle is None:
+        if event is None or event.step_handle is None:
             continue
+        handle = event.step_handle
         enclosing = graph_instances(job_def, handle)
         for depth, graph_instance in enumerate(enclosing):
             graph = graphs.setdefault(
@@ -271,12 +289,8 @@ def _emit_graph_spans(
         if mapping_key is not None:
             attributes["dagster.mapping_key"] = mapping_key
         if len(path) == 1:
-            try:
-                assets_def = job_def.asset_layer.get_assets_def_for_node(NodeHandle(path[0], None))
-            except Exception:  # noqa: BLE001 -- the keys are a nicety, never worth a failed run
-                assets_def = None
-            if assets_def is not None:
-                keys = sorted(k.to_user_string() for k in assets_def.keys)
+            keys = _asset_keys_of_graph(job_def.asset_layer, path[0])
+            if keys:
                 attributes["dagster.asset_keys"] = ",".join(keys)
         parent = parent_span_context(run_id, graph["parents"], external)
         token = _forced_span_id.set(_graph_span_id(run_id, path, mapping_key))

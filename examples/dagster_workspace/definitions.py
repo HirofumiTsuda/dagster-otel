@@ -43,10 +43,11 @@ from dagster import (
     Definitions,
     asset_check,
     logger,
+    multiprocess_executor,
 )
 from dagster_dbt import DbtCliResource, DbtProject, dbt_assets
 
-from dagster_otel import traced
+from dagster_otel import traced, traced_executor
 from dagster_otel.dbt import traced_dbt
 
 jaffle_shop_project = DbtProject(project_dir=Path(__file__).parent.parent / "jaffle_shop")
@@ -97,8 +98,12 @@ def capturing_logger(init_context):
     return py_logger
 
 
+# `traced_executor()` (Issue #136): one span for the whole run, with every step under it,
+# so a trace reads `run -> step -> asset -> check`. Drop the `executor=` line to get the
+# plain shape, where the dbt step is the top of the trace.
 defs = Definitions(
     assets=[jaffle_shop_dbt_assets],
+    executor=traced_executor(multiprocess_executor),
     asset_checks=[customers_row_count_check],
     resources={"dbt": dbt_resource},
     loggers={"capturing_logger": capturing_logger},

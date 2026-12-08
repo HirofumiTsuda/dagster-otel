@@ -27,10 +27,10 @@ job's executor, so it emits no run span, and its steps are parented as before.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, Any, cast
 
-from dagster import ExecutorDefinition
+from dagster import AssetKey, ExecutorDefinition
 from dagster._core.events import DagsterEvent, DagsterEventType
 from dagster._core.executor.base import Executor
 from opentelemetry import trace
@@ -147,12 +147,19 @@ def upstream_step_span_contexts(
     return contexts
 
 
-def _span_name_and_attributes(run: Any) -> tuple[str, dict[str, str]]:
+def _span_name_and_attributes(
+    run: Any, implicit_job_assets: Iterable[AssetKey] = ()
+) -> tuple[str, dict[str, str]]:
+    """The run span's name and attributes. An implicit asset job (`__ASSET_JOB`) is named
+    after its assets, and a run that did not select any (a GraphQL launch with no
+    selection, say) gets the job's own, `implicit_job_assets`."""
     attributes = {"dagster.run_id": run.run_id, "dagster.job_name": run.job_name}
-    asset_keys = sorted(k.to_user_string() for k in (run.asset_selection or ()))
+    implicit = run.job_name.startswith("__ASSET_JOB")
+    keys = run.asset_selection or (implicit_job_assets if implicit else ())
+    asset_keys = sorted(k.to_user_string() for k in keys)
     if asset_keys:
         attributes["dagster.asset_keys"] = ",".join(asset_keys)
-    if run.job_name.startswith("__ASSET_JOB") and asset_keys:
+    if implicit and asset_keys:
         shown = ", ".join(asset_keys[:_MAX_ASSET_KEYS_IN_NAME])
         more = ", ..." if len(asset_keys) > _MAX_ASSET_KEYS_IN_NAME else ""
         return f"run {shown}{more}", attributes
@@ -200,7 +207,8 @@ class _TracedExecutor(Executor):
         if run.parent_run_id is not None:
             links.append(Link(run_span_context(run.parent_run_id)))
 
-        name, attributes = _span_name_and_attributes(run)
+        job_def = plan_context.job.get_definition()
+        name, attributes = _span_name_and_attributes(run, job_def.asset_layer.executable_asset_keys)
         record = instance.get_run_record_by_id(run.run_id)
         started_at = record.start_time if record is not None else None
 

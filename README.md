@@ -8,8 +8,8 @@
 [![k8s e2e](https://github.com/HirofumiTsuda/dagster-otel/actions/workflows/k8s-e2e.yml/badge.svg)](https://github.com/HirofumiTsuda/dagster-otel/actions/workflows/k8s-e2e.yml)
 [![License: MIT](https://img.shields.io/github/license/HirofumiTsuda/dagster-otel)](LICENSE)
 
-OpenTelemetry tracing for Dagster ops and assets -- with trace/span IDs correlated into
-your own log lines -- without giving up ownership of your op/asset definitions to a
+OpenTelemetry tracing and observability for Dagster ops and assets -- with trace/span IDs
+correlated into your own log lines -- without giving up ownership of your op/asset definitions to a
 third-party decorator, and without monkeypatching Dagster internals.
 
 > Need tracing without adding `@traced()` calls -- pipelines you don't own the

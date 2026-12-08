@@ -438,28 +438,68 @@ def get_dynamic_graph_job():  # type: ignore[no-untyped-def]
     return dynamic_graph_job
 
 
-def test_a_dynamically_mapped_graph_shares_one_span(spans: InMemorySpanExporter) -> None:
-    """The graph path has no mapping key, so every mapped instance of a graph falls under
-    the same graph span, each step still telling itself apart by its `dagster.step_key`."""
+def test_each_instance_of_a_dynamically_mapped_graph_gets_its_span(
+    spans: InMemorySpanExporter,
+) -> None:
+    """Every step in a mapped graph carries the instance's mapping key, which is what
+    tells the instances' spans apart."""
     _, success = _run(get_dynamic_graph_job)
     assert success
     finished = spans.get_finished_spans()
-    graph_spans = [s for s in finished if s.name == "graph mapped_graph"]
-    assert len(graph_spans) == 1
-    run_span = _by_name(spans)["run dynamic_graph_job"]
-    assert graph_spans[0].parent is not None
-    assert graph_spans[0].parent.span_id == _ctx(run_span).span_id
-
-    works = [s for s in finished if s.name == "work"]
-    assert sorted(str((s.attributes or {})["dagster.step_key"]) for s in works) == [
-        "mapped_graph.work[a]",
-        "mapped_graph.work[b]",
+    by_name = _by_name(spans)
+    run_span = by_name["run dynamic_graph_job"]
+    assert sorted(s.name for s in finished if s.name.startswith("graph ")) == [
+        "graph mapped_graph[a]",
+        "graph mapped_graph[b]",
     ]
+    for key in ("a", "b"):
+        instance = by_name[f"graph mapped_graph[{key}]"]
+        assert instance.parent is not None
+        assert instance.parent.span_id == _ctx(run_span).span_id
+        assert instance.attributes is not None
+        assert instance.attributes["dagster.mapping_key"] == key
+        works = [
+            s
+            for s in finished
+            if s.name == "work"
+            and (s.attributes or {})["dagster.step_key"] == f"mapped_graph.work[{key}]"
+        ]
+        assert len(works) == 1
+        assert works[0].parent is not None
+        assert works[0].parent.span_id == _ctx(instance).span_id
+
+    # The collecting step is outside the graph.
+    collect_span = by_name["collect"]
+    assert collect_span.parent is not None
+    assert collect_span.parent.span_id == _ctx(run_span).span_id
+
+
+@graph
+def holder_graph() -> None:
+    fan_out().map(work)
+
+
+@job(executor_def=traced_executor(in_process_executor))
+def mapped_op_in_graph_job() -> None:
+    holder_graph()
+
+
+def get_mapped_op_in_graph_job():  # type: ignore[no-untyped-def]
+    return mapped_op_in_graph_job
+
+
+def test_a_mapped_op_inside_a_plain_graph_does_not_split_the_graph(
+    spans: InMemorySpanExporter,
+) -> None:
+    """`holder_graph.work[a]` has the same shape as a step of a mapped graph, but the
+    graph is not what is mapped: one graph span, with both steps under it."""
+    _, success = _run(get_mapped_op_in_graph_job)
+    assert success
+    finished = spans.get_finished_spans()
+    graph_spans = [s for s in finished if s.name.startswith("graph ")]
+    assert [s.name for s in graph_spans] == ["graph holder_graph"]
+    works = [s for s in finished if s.name == "work"]
+    assert len(works) == 2
     for s in works:
         assert s.parent is not None
         assert s.parent.span_id == _ctx(graph_spans[0]).span_id
-
-    # The collecting step is outside the graph.
-    collect_span = _by_name(spans)["collect"]
-    assert collect_span.parent is not None
-    assert collect_span.parent.span_id == _ctx(run_span).span_id

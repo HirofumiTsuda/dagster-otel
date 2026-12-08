@@ -267,7 +267,7 @@ Under [`traced_executor()`](#one-span-for-the-whole-run-optional) a `@graph_asse
 `@graph` inside it) gets a span of its own, `graph <name>`, from its first step's start to
 its last step's end, with `dagster.asset_keys` on a graph asset's. It is marked as an error
 if a step in it failed, and an inner `@op` without `@traced()` still counts towards its
-duration. Without `traced_executor()` there is no graph span. Either way,
+duration. Each instance of a dynamically mapped graph (`.map(my_graph)`) gets its own span, `graph my_graph[a]`, with `dagster.mapping_key`. Without `traced_executor()` there is no graph span. Either way,
 `@traced()` doesn't belong on a `@graph_asset`'s own decorated function --
 that function is a definition-time *composition* of other ops (it wires up
 which `@op` depends on which, called once at definition time), not a

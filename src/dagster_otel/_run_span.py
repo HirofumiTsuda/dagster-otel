@@ -28,7 +28,7 @@ job's executor, so it emits no run span, and its steps are parented as before.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from dagster import AssetKey, ExecutorDefinition
@@ -87,25 +87,56 @@ def run_span_context(run_id: str, external: SpanContext | None = None) -> SpanCo
     )
 
 
+#: One enclosing graph of a step: its node path, and the mapping key of the instance of
+#: it the step belongs to (`None` unless the graph is dynamically mapped).
+GraphInstance = tuple[tuple[str, ...], "str | None"]
+
+
+def graph_instances(job_def: Any, step_handle: Any) -> list[GraphInstance]:
+    """The `@graph`s a step is inside, outermost first (Issue #139).
+
+    Every step inside a graph that is dynamically mapped (`dyn.map(my_graph)`) carries
+    that instance's mapping key (`my_graph.op[a]`), which is how the instances are told
+    apart. The same key also sits on a step that is itself the thing mapped inside a plain
+    graph, so whether a graph is mapped is read off the job definition
+    (`DependencyStructure.is_dynamic_mapped`) rather than guessed from the step key: the
+    key belongs to a graph once it or an enclosing graph is mapped.
+    """
+    path = tuple(step_handle.node_handle.path)
+    key = getattr(step_handle, "mapping_key", None)
+    instances: list[GraphInstance] = []
+    try:
+        mapped = False
+        graph = job_def.graph
+        for depth in range(1, len(path)):
+            name = path[depth - 1]
+            mapped = mapped or graph.dependency_structure.is_dynamic_mapped(name)
+            instances.append((path[:depth], key if mapped else None))
+            graph = graph.node_named(name).definition
+    except Exception:  # noqa: BLE001 -- fall back to one span per graph, same on both sides
+        instances = [(path[:depth], None) for depth in range(1, len(path))]
+    return instances
+
+
 def graph_span_context(
-    run_id: str, graph_path: tuple[str, ...], external: SpanContext | None = None
+    run_id: str, instance: GraphInstance, external: SpanContext | None = None
 ) -> SpanContext:
-    """The context of the span of the `@graph`/`@graph_asset` at `graph_path` (Issue #139)."""
+    """The context of the span of one instance of a `@graph`/`@graph_asset` (Issue #139)."""
     return SpanContext(
         trace_id=run_span_context(run_id, external).trace_id,
-        span_id=_graph_span_id(run_id, graph_path),
+        span_id=_graph_span_id(run_id, *instance),
         is_remote=True,
         trace_flags=TraceFlags(TraceFlags.SAMPLED),
     )
 
 
 def parent_span_context(
-    run_id: str, graph_path: tuple[str, ...], external: SpanContext | None = None
+    run_id: str, enclosing: Sequence[GraphInstance], external: SpanContext | None = None
 ) -> SpanContext:
-    """What a step, or a graph, whose enclosing graphs are `graph_path` parents under:
-    the innermost graph's span, or the run span when it is not inside one."""
-    if graph_path:
-        return graph_span_context(run_id, graph_path, external)
+    """What a step, or a graph, whose enclosing graphs are `enclosing` (outermost first)
+    parents under: the innermost graph's span, or the run span when it is not in one."""
+    if enclosing:
+        return graph_span_context(run_id, enclosing[-1], external)
     return run_span_context(run_id, external)
 
 
@@ -212,18 +243,20 @@ def _emit_graph_spans(
     last event of any step under it. Those are read from the run's event log when the run
     ends, so the times are the steps' own (an event's receipt time here would trail the
     step's start), and a graph none of whose steps ran (a retry that skipped it) has no
-    span. A step's node handle gives its graph path, which excludes a dynamic mapping
-    key, so all the mapped instances of a graph share one span.
+    span. Every instance of a dynamically mapped graph gets its own span, `graph name[key]`.
     """
-    graphs: dict[tuple[str, ...], dict[str, Any]] = {}
+    graphs: dict[GraphInstance, dict[str, Any]] = {}
     for entry in instance.all_logs(run_id, of_type=_STEP_EVENT_TYPES):
         event = entry.dagster_event
         handle = event.step_handle if event is not None else None
         if handle is None:
             continue
-        path = tuple(handle.node_handle.path)
-        for depth in range(1, len(path)):
-            graph = graphs.setdefault(path[:depth], {"start": None, "end": 0.0, "failed": False})
+        enclosing = graph_instances(job_def, handle)
+        for depth, graph_instance in enumerate(enclosing):
+            graph = graphs.setdefault(
+                graph_instance,
+                {"start": None, "end": 0.0, "failed": False, "parents": enclosing[:depth]},
+            )
             if event.event_type == DagsterEventType.STEP_START:
                 graph["start"] = min(graph["start"] or entry.timestamp, entry.timestamp)
             graph["end"] = max(graph["end"], entry.timestamp)
@@ -231,9 +264,12 @@ def _emit_graph_spans(
 
     tracer = get_tracer("dagster_otel")
     # Outer graphs first, so a parent is always started before its children.
-    for path in sorted(graphs, key=len):
-        graph = graphs[path]
+    for graph_instance in sorted(graphs, key=lambda g: len(g[0])):
+        path, mapping_key = graph_instance
+        graph = graphs[graph_instance]
         attributes = {"dagster.run_id": run_id, "dagster.graph": ".".join(path)}
+        if mapping_key is not None:
+            attributes["dagster.mapping_key"] = mapping_key
         if len(path) == 1:
             try:
                 assets_def = job_def.asset_layer.get_assets_def_for_node(NodeHandle(path[0], None))
@@ -242,11 +278,11 @@ def _emit_graph_spans(
             if assets_def is not None:
                 keys = sorted(k.to_user_string() for k in assets_def.keys)
                 attributes["dagster.asset_keys"] = ",".join(keys)
-        parent = parent_span_context(run_id, path[:-1], external)
-        token = _forced_span_id.set(_graph_span_id(run_id, path))
+        parent = parent_span_context(run_id, graph["parents"], external)
+        token = _forced_span_id.set(_graph_span_id(run_id, path, mapping_key))
         try:
             span = tracer.start_span(
-                f"graph {path[-1]}",
+                f"graph {path[-1]}" + ("" if mapping_key is None else f"[{mapping_key}]"),
                 context=trace.set_span_in_context(trace.NonRecordingSpan(parent)),
                 attributes=attributes,
                 start_time=int((graph["start"] or graph["end"]) * 1e9),

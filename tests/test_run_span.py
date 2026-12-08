@@ -248,6 +248,17 @@ def test_implicit_asset_job_is_named_after_its_assets() -> None:
     name, _ = _span_name_and_attributes(run("__ASSET_JOB", ["a", "b", "c", "d"]))
     assert name == "run a, b, c, ..."
 
+    # A launch that selected nothing falls back to the implicit job's own assets ...
+    name, attrs = _span_name_and_attributes(
+        run("__ASSET_JOB", None), [AssetKey("raw"), AssetKey("cleaned")]
+    )
+    assert name == "run cleaned, raw"
+    assert attrs["dagster.asset_keys"] == "cleaned,raw"
+    # ... but a named job never borrows them.
+    name, attrs = _span_name_and_attributes(run("my_job", None), [AssetKey("raw")])
+    assert name == "run my_job"
+    assert "dagster.asset_keys" not in attrs
+
     # A named job keeps its own name, and only gets the attribute if it has assets.
     name, attrs = _span_name_and_attributes(run("my_job", None))
     assert name == "run my_job"

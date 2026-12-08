@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "dagster-otel"
 dynamic = ["version"]
-description = "OpenTelemetry tracing for Dagster ops and assets, without giving up ownership of your op/asset definitions"
+description = "OpenTelemetry tracing and observability for Dagster ops and assets, without giving up ownership of your op/asset definitions"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"

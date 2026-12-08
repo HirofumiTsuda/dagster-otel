@@ -98,6 +98,7 @@ Source = "https://github.com/HirofumiTsuda/dagster-otel"
 Issues = "https://github.com/HirofumiTsuda/dagster-otel/issues"
 Documentation = "https://github.com/HirofumiTsuda/dagster-otel#readme"
 Changelog = "https://github.com/HirofumiTsuda/dagster-otel/blob/main/CHANGELOG.md"
+Article = "https://dev.to/hirofumi_tsuda/opentelemetry-tracing-for-dagster-without-monkeypatching-or-giving-up-opasset-g3d"
 
 [tool.hatch.version]
 path = "src/dagster_otel/version.py"

@@ -1,0 +1,254 @@
+"""`traced_executor()` (Issue #136): a run-level root span, with every step under it.
+
+Run through real Dagster (`execute_job` on a reconstructable job, an ephemeral
+instance) rather than a fake context: the whole point is what the executor sees in the
+run worker and what a step finds out about its own job, neither of which a stand-in
+can prove. `in_process_executor` keeps everything in this process so the in-memory
+exporter sees every span; the multiprocess/k8s cases are covered by the
+verify-tracing skill against a real backend.
+"""
+
+import json
+from types import SimpleNamespace
+
+import pytest
+from dagster import (
+    AssetKey,
+    DagsterInstance,
+    ExecutorDefinition,
+    ReexecutionOptions,
+    execute_job,
+    in_process_executor,
+    job,
+    multiprocess_executor,
+    op,
+    reconstructable,
+)
+from opentelemetry import trace
+from opentelemetry.sdk.trace import ReadableSpan
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode, format_span_id, format_trace_id
+
+from dagster_otel import EXTERNAL_TRACE_CONTEXT_TAG_KEY, traced, traced_executor
+from dagster_otel._run_span import (
+    _span_name_and_attributes,
+    _TracedExecutorDefinition,
+    run_span_context,
+)
+from dagster_otel._setup import _span_id_from_run_id, _trace_id_from_run_id
+
+
+@op
+@traced()
+def root_a() -> int:
+    return 1
+
+
+@op
+@traced()
+def root_b() -> int:
+    return 2
+
+
+@op
+@traced()
+def merge(a: int, b: int) -> int:
+    return a + b
+
+
+@op
+@traced()
+def boom(x: int) -> int:
+    raise RuntimeError("boom")
+
+
+@job(executor_def=traced_executor(in_process_executor))
+def traced_job() -> None:
+    merge(root_a(), root_b())
+
+
+@job(executor_def=traced_executor(in_process_executor))
+def failing_job() -> None:
+    boom(root_a())
+
+
+@job(executor_def=in_process_executor)
+def plain_job() -> None:
+    merge(root_a(), root_b())
+
+
+def get_traced_job():  # type: ignore[no-untyped-def]
+    return traced_job
+
+
+def get_failing_job():  # type: ignore[no-untyped-def]
+    return failing_job
+
+
+def get_plain_job():  # type: ignore[no-untyped-def]
+    return plain_job
+
+
+def _run(fn, tags: dict[str, str] | None = None):  # type: ignore[no-untyped-def]
+    with DagsterInstance.ephemeral() as instance:
+        result = execute_job(reconstructable(fn), instance=instance, tags=tags)
+        return result.run_id, result.success
+
+
+def _by_name(exporter: InMemorySpanExporter) -> dict[str, ReadableSpan]:
+    return {s.name: s for s in exporter.get_finished_spans()}
+
+
+def _ctx(span: ReadableSpan) -> trace.SpanContext:
+    assert span.context is not None
+    return span.context
+
+
+def test_steps_are_children_of_one_run_span(spans: InMemorySpanExporter) -> None:
+    run_id, success = _run(get_traced_job)
+    assert success
+    by_name = _by_name(spans)
+    run_span = by_name["run traced_job"]
+
+    # The run span is the trace's root, with ids derived from the run_id.
+    assert run_span.parent is None
+    assert _ctx(run_span).span_id == _span_id_from_run_id(run_id)
+    assert _ctx(run_span).trace_id == _trace_id_from_run_id(run_id)
+    assert run_span.attributes is not None
+    assert run_span.attributes["dagster.run_id"] == run_id
+
+    # Every step, root or not, hangs off it -- including the fan-in one.
+    for step in ("root_a", "root_b", "merge"):
+        s = by_name[step]
+        assert s.parent is not None
+        assert s.parent.span_id == _ctx(run_span).span_id, step
+        assert _ctx(s).trace_id == _ctx(run_span).trace_id, step
+
+    # A step's real dependencies are Links, not parents.
+    merge_links = {format_span_id(link.context.span_id) for link in by_name["merge"].links}
+    assert merge_links == {
+        format_span_id(_ctx(by_name["root_a"]).span_id),
+        format_span_id(_ctx(by_name["root_b"]).span_id),
+    }
+    assert not by_name["root_a"].links
+
+    # It spans the whole run.
+    assert run_span.start_time is not None and run_span.end_time is not None
+    assert by_name["root_a"].start_time is not None and by_name["merge"].end_time is not None
+    assert run_span.start_time <= by_name["root_a"].start_time
+    assert run_span.end_time >= by_name["merge"].end_time
+
+
+def test_a_failed_step_marks_the_run_span_as_an_error(spans: InMemorySpanExporter) -> None:
+    _, success = _run(get_failing_job)
+    assert not success
+    by_name = _by_name(spans)
+    assert by_name["run failing_job"].status.status_code == StatusCode.ERROR
+    assert by_name["boom"].status.status_code == StatusCode.ERROR
+    assert by_name["root_a"].status.status_code != StatusCode.ERROR
+    assert by_name["boom"].parent is not None
+    assert by_name["boom"].parent.span_id == _ctx(by_name["run failing_job"]).span_id
+
+
+def test_without_traced_executor_nothing_changes(spans: InMemorySpanExporter) -> None:
+    _run(get_plain_job)
+    by_name = _by_name(spans)
+    assert not any(name.startswith("run ") for name in by_name)
+    # Still the upstream-parent model: merge's parent is one of its upstream steps.
+    merge_parent = by_name["merge"].parent
+    assert merge_parent is not None
+    assert merge_parent.span_id in {
+        _ctx(by_name["root_a"]).span_id,
+        _ctx(by_name["root_b"]).span_id,
+    }
+
+
+def test_run_span_nests_under_an_external_trace_context(spans: InMemorySpanExporter) -> None:
+    """Issue #13's tag still seeds the run: the run span is the external span's child
+    and the whole run shares its trace_id."""
+    ext_trace_id, ext_span_id = 0xABCDEF0123456789ABCDEF0123456789, 0x1234567890ABCDEF
+    carrier = {"traceparent": f"00-{ext_trace_id:032x}-{ext_span_id:016x}-01"}
+    run_id, success = _run(
+        get_traced_job, tags={EXTERNAL_TRACE_CONTEXT_TAG_KEY: json.dumps(carrier)}
+    )
+    assert success
+    by_name = _by_name(spans)
+    run_span = by_name["run traced_job"]
+
+    assert run_span.parent is not None
+    assert run_span.parent.span_id == ext_span_id
+    assert format_trace_id(_ctx(run_span).trace_id) == f"{ext_trace_id:032x}"
+    assert _ctx(run_span).span_id == _span_id_from_run_id(run_id)
+    for step in ("root_a", "root_b", "merge"):
+        s = by_name[step]
+        assert _ctx(s).trace_id == ext_trace_id
+        assert s.parent is not None
+        assert s.parent.span_id == _ctx(run_span).span_id
+
+
+def test_a_retry_run_links_back_to_the_run_it_retried(spans: InMemorySpanExporter) -> None:
+    with DagsterInstance.ephemeral() as instance:
+        first = execute_job(reconstructable(get_failing_job), instance=instance)
+        assert not first.success
+        spans.clear()
+        retry = execute_job(
+            reconstructable(get_failing_job),
+            instance=instance,
+            reexecution_options=ReexecutionOptions.from_failure(first.run_id, instance),
+        )
+    run_span = next(s for s in spans.get_finished_spans() if s.name == "run failing_job")
+    assert _ctx(run_span).span_id == _span_id_from_run_id(retry.run_id)
+    assert [link.context.span_id for link in run_span.links] == [_span_id_from_run_id(first.run_id)]
+
+
+def test_no_run_span_when_the_sdk_is_disabled(
+    spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
+    _, success = _run(get_traced_job)
+    assert success
+    assert not spans.get_finished_spans()
+
+
+def test_wrapping_is_idempotent_and_survives_configured() -> None:
+    wrapped = traced_executor(multiprocess_executor)
+    assert isinstance(wrapped, _TracedExecutorDefinition)
+    assert traced_executor(wrapped) is wrapped
+    assert wrapped.name == multiprocess_executor.name
+
+    configured = wrapped.configured({"max_concurrent": 2})
+    assert isinstance(configured, _TracedExecutorDefinition)
+    # And wrapping an already-configured executor works the other way round too.
+    assert isinstance(
+        traced_executor(multiprocess_executor.configured({"max_concurrent": 2})),
+        _TracedExecutorDefinition,
+    )
+    assert not isinstance(multiprocess_executor, _TracedExecutorDefinition)
+    assert isinstance(wrapped, ExecutorDefinition)
+
+
+def test_run_span_context_uses_the_external_trace_id_when_given() -> None:
+    external = trace.SpanContext(
+        trace_id=0x1234, span_id=0x5678, is_remote=True, trace_flags=trace.TraceFlags(1)
+    )
+    assert run_span_context("r1").trace_id == _trace_id_from_run_id("r1")
+    assert run_span_context("r1", external).trace_id == 0x1234
+    assert run_span_context("r1", external).span_id == _span_id_from_run_id("r1")
+
+
+def test_implicit_asset_job_is_named_after_its_assets() -> None:
+    def run(job_name: str, keys: list[str] | None) -> SimpleNamespace:
+        selection = frozenset(AssetKey(k) for k in keys) if keys else None
+        return SimpleNamespace(run_id="r", job_name=job_name, asset_selection=selection)
+
+    name, attrs = _span_name_and_attributes(run("__ASSET_JOB", ["raw", "cleaned"]))
+    assert name == "run cleaned, raw"
+    assert attrs["dagster.asset_keys"] == "cleaned,raw"
+
+    name, _ = _span_name_and_attributes(run("__ASSET_JOB", ["a", "b", "c", "d"]))
+    assert name == "run a, b, c, ..."
+
+    # A named job keeps its own name, and only gets the attribute if it has assets.
+    name, attrs = _span_name_and_attributes(run("my_job", None))
+    assert name == "run my_job"
+    assert "dagster.asset_keys" not in attrs

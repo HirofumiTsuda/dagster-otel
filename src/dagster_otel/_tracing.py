@@ -57,6 +57,7 @@ from typing import Any, Generic, ParamSpec, Protocol, TypeVar, cast, overload
 
 from dagster import OpExecutionContext, get_dagster_logger
 from opentelemetry import context as otel_context
+from opentelemetry import trace
 from opentelemetry.trace import Link
 
 from dagster_otel._logging import TraceContextFilter
@@ -71,6 +72,7 @@ from dagster_otel._propagation import (
     find_upstream_trace_contexts,
     publish_trace_context,
 )
+from dagster_otel._run_span import run_span_context, run_span_enabled
 from dagster_otel._setup import _current_run_id, _sdk_disabled, configure, get_tracer
 from dagster_otel._types import ExecutionContext
 
@@ -172,7 +174,19 @@ def _open_span(context: ExecutionContext, name: str | None) -> Generator[None, N
     # depending on two independent roots) is then visible as extra Links on the span
     # rather than silently collapsing onto whichever upstream happened to be found.
     upstream_contexts = find_upstream_trace_contexts(context, runs)
-    if upstream_contexts:
+    if run_span_enabled(context):
+        # Issue #136: the run has a run-level root span (`traced_executor()`), so every
+        # step is its child -- however many roots or upstreams it has -- and its real
+        # dependencies are Links. The parent's span_id comes from the run_id, so nothing
+        # another step published is needed to find it. The trace_id is the external
+        # caller's if the run was seeded with one (the run span is its child), else the
+        # run_id-derived one.
+        external_carrier = find_external_trace_context(context, runs)
+        external = carrier_to_span_context(external_carrier) if external_carrier else None
+        run_span = trace.NonRecordingSpan(run_span_context(context.run.run_id, external))
+        otel_context.attach(trace.set_span_in_context(run_span))
+        links = [Link(carrier_to_span_context(c)) for c in upstream_contexts]
+    elif upstream_contexts:
         primary_context, *secondary_contexts = upstream_contexts
         _activate_trace_context(primary_context)
         links = [Link(carrier_to_span_context(c)) for c in secondary_contexts]

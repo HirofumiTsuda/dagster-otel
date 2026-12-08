@@ -129,6 +129,37 @@ graph TD
 dependency it can't have as a second parent -- both relationships stay visible on
 the span, not just whichever upstream happened to be found first.
 
+### One span for the whole run (optional)
+
+By default a step nests under its upstream step, and a run has no span of its own. Wrap
+your executor in `traced_executor()` to get one span per run, with every step under it:
+
+```python
+from dagster import Definitions, multiprocess_executor
+from dagster_otel import traced_executor
+
+defs = Definitions(
+    jobs=[...],
+    executor=traced_executor(multiprocess_executor),  # or k8s_job_executor, etc.
+)
+```
+
+The run span covers the run from its start to its end, and it is the parent of every
+`@traced()` step -- however many roots the run has. A step's real dependencies are
+`Link`s to its upstream steps instead of parents. On `k8s_job_executor` that makes the
+time before a step's pod starts visible as the gap between the run span's start and the
+step's. The run span is a child of the external trace context if the run has one (see
+[Nest a run under an external trace](#nest-a-run-under-an-external-trace)), and a retry
+run links back to the run it retried.
+
+- **It runs in the run worker**, so that process needs the same `OTEL_*` settings the
+  steps have. With `K8sRunLauncher`, that means the run pod's environment, not only the
+  step pods'.
+- **A job with its own `executor_def`** ignores the one on `Definitions`; wrap that one.
+- **If the run worker itself dies** (OOM, node loss) the run span is never ended, so it
+  is never exported, and the steps that did run show a parent that is missing.
+- **`execute_in_process()`** ignores the job's executor, so it emits no run span.
+
 ### dbt
 
 For `@dbt_assets`, `dagster_otel.dbt.traced_dbt()` is a drop-in replacement for
@@ -346,6 +377,7 @@ security vulnerability goes to [SECURITY.md](SECURITY.md) instead. See
 - [x] Log/trace correlation via a public `logging.Filter` on `context.log`
 - [x] `traced_dbt()` for per-dbt-node (model/seed/test) spans
 - [x] `traced_sensor()` / `traced_schedule()` for tick evaluation
+- [x] Optional run-level root span with `traced_executor()` ([#136](https://github.com/HirofumiTsuda/dagster-otel/issues/136))
 - [x] External trace context nesting (`EXTERNAL_TRACE_CONTEXT_TAG_KEY`)
 - [x] Deterministic multi-root trace_id, so independent roots in the same run
       never land in separate traces

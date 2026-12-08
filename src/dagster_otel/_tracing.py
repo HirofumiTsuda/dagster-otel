@@ -73,7 +73,7 @@ from dagster_otel._propagation import (
     publish_trace_context,
 )
 from dagster_otel._run_span import (
-    run_span_context,
+    parent_span_context,
     run_span_enabled,
     step_span_context,
     upstream_step_span_contexts,
@@ -197,8 +197,13 @@ def _open_span(context: ExecutionContext, name: str | None) -> Generator[None, N
         # one.
         external_carrier = find_external_trace_context(context, runs)
         external = carrier_to_span_context(external_carrier) if external_carrier else None
-        run_span = trace.NonRecordingSpan(run_span_context(context.run.run_id, external))
-        otel_context.attach(trace.set_span_in_context(run_span))
+        # Issue #139: a step inside a `@graph`/`@graph_asset` parents under the innermost
+        # graph's span (the run worker emits it), derived from its own node handle.
+        graph_path = tuple(context.get_step_execution_context().step.node_handle.path[:-1])
+        parent = trace.NonRecordingSpan(
+            parent_span_context(context.run.run_id, graph_path, external)
+        )
+        otel_context.attach(trace.set_span_in_context(parent))
         link_contexts = upstream_step_span_contexts(context, external)
         # An op-level `RetryPolicy` retry also links to the attempt before it.
         if context.retry_number > 0:

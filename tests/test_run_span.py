@@ -15,9 +15,14 @@ import pytest
 from dagster import (
     AssetKey,
     DagsterInstance,
+    Definitions,
     ExecutorDefinition,
     ReexecutionOptions,
+    asset,
+    define_asset_job,
     execute_job,
+    graph,
+    graph_asset,
     in_process_executor,
     job,
     multiprocess_executor,
@@ -35,7 +40,7 @@ from dagster_otel._run_span import (
     _TracedExecutorDefinition,
     run_span_context,
 )
-from dagster_otel._setup import _span_id_from_run_id, _trace_id_from_run_id
+from dagster_otel._setup import _graph_span_id, _span_id_from_run_id, _trace_id_from_run_id
 
 
 @op
@@ -263,3 +268,134 @@ def test_implicit_asset_job_is_named_after_its_assets() -> None:
     name, attrs = _span_name_and_attributes(run("my_job", None))
     assert name == "run my_job"
     assert "dagster.asset_keys" not in attrs
+
+
+# --- Issue #139: a span per @graph / @graph_asset -------------------------------------
+
+
+@op
+@traced()
+def g_extract() -> int:
+    return 1
+
+
+@op
+@traced()
+def g_transform(x: int) -> int:
+    return x + 1
+
+
+@op
+@traced()
+def g_load(x: int) -> int:
+    return x
+
+
+@graph
+def inner_graph(x: int) -> int:
+    return g_load(x)
+
+
+@graph_asset
+def my_graph_asset() -> int:
+    return inner_graph(g_transform(g_extract()))
+
+
+@asset
+@traced()
+def downstream(my_graph_asset: int) -> int:
+    return my_graph_asset
+
+
+def get_graph_asset_job():  # type: ignore[no-untyped-def]
+    return Definitions(
+        assets=[my_graph_asset, downstream],
+        jobs=[define_asset_job("ga_job", executor_def=traced_executor(in_process_executor))],
+    ).resolve_job_def("ga_job")
+
+
+def test_a_graph_asset_gets_a_span_between_the_run_and_its_steps(
+    spans: InMemorySpanExporter,
+) -> None:
+    run_id, success = _run(get_graph_asset_job)
+    assert success
+    by_name = _by_name(spans)
+    run_span = by_name["run ga_job"]
+    graph_span = by_name["graph my_graph_asset"]
+    nested = by_name["graph inner_graph"]
+
+    assert graph_span.parent is not None and nested.parent is not None
+    assert graph_span.parent.span_id == _ctx(run_span).span_id
+    assert _ctx(graph_span).span_id == _graph_span_id(run_id, ("my_graph_asset",))
+    assert nested.parent.span_id == _ctx(graph_span).span_id
+    assert graph_span.attributes is not None
+    assert graph_span.attributes["dagster.asset_keys"] == "my_graph_asset"
+
+    for step, parent in (
+        ("g_extract", graph_span),
+        ("g_transform", graph_span),
+        ("g_load", nested),
+        ("downstream", run_span),
+    ):
+        s = by_name[step]
+        assert s.parent is not None
+        assert s.parent.span_id == _ctx(parent).span_id, step
+        assert _ctx(s).trace_id == _ctx(run_span).trace_id
+
+    # A graph spans its steps and sits inside the run.
+    for graph_, steps in (
+        (graph_span, ("g_extract", "g_transform", "g_load")),
+        (nested, ("g_load",)),
+    ):
+        assert graph_.start_time is not None and graph_.end_time is not None
+        for step in steps:
+            assert by_name[step].start_time is not None and by_name[step].end_time is not None
+            assert graph_.start_time <= by_name[step].start_time
+            assert graph_.end_time >= by_name[step].end_time
+    assert run_span.start_time is not None and run_span.end_time is not None
+    assert run_span.start_time <= graph_span.start_time
+    assert run_span.end_time >= graph_span.end_time
+
+
+@op
+@traced()
+def g_boom(x: int) -> int:
+    raise RuntimeError("boom")
+
+
+@graph
+def failing_graph(x: int) -> int:
+    return g_boom(x)
+
+
+@job(executor_def=traced_executor(in_process_executor))
+def failing_graph_job() -> None:
+    failing_graph(g_extract())
+
+
+def get_failing_graph_job():  # type: ignore[no-untyped-def]
+    return failing_graph_job
+
+
+def test_a_plain_job_graph_failure_marks_its_span(spans: InMemorySpanExporter) -> None:
+    _, success = _run(get_failing_graph_job)
+    assert not success
+    by_name = _by_name(spans)
+    assert by_name["graph failing_graph"].status.status_code == StatusCode.ERROR
+    assert by_name["g_boom"].parent is not None
+    assert by_name["g_boom"].parent.span_id == _ctx(by_name["graph failing_graph"]).span_id
+    # g_extract is a top-level op: still the run span's child, and no graph span for it.
+    assert by_name["g_extract"].parent is not None
+    assert by_name["g_extract"].parent.span_id == _ctx(by_name["run failing_graph_job"]).span_id
+    assert "graph g_extract" not in by_name
+
+
+def test_no_graph_span_without_the_run_span(spans: InMemorySpanExporter) -> None:
+    @job(executor_def=in_process_executor)
+    def plain_graph_job() -> None:
+        failing_graph(g_extract())
+
+    # Not reconstructable, so run in this process.
+    with DagsterInstance.ephemeral() as instance:
+        plain_graph_job.execute_in_process(instance=instance, raise_on_error=False)
+    assert not any(s.name.startswith("graph ") for s in spans.get_finished_spans())

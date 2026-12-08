@@ -159,6 +159,19 @@ graph TD
     root_b -.->|Link| merge_op
 ```
 
+With a `@graph_asset` (or a `@graph`), `traced_executor()` also gives it a span between the
+run and its steps, nested like the graphs are: `run -> graph asset -> inner graph -> op`.
+
+```mermaid
+graph TD
+    run[run] --> ga[graph my_graph_asset]
+    run --> downstream[downstream]
+    ga --> extract[extract]
+    ga --> transform[transform]
+    ga --> inner[graph inner_graph]
+    inner --> load[load]
+```
+
 ### One span for the whole run (optional)
 
 By default a step nests under its upstream step, and a run has no span of its own. Wrap
@@ -250,6 +263,11 @@ verification.
 
 ### Not for `@graph_asset`
 
+Under [`traced_executor()`](#one-span-for-the-whole-run-optional) a `@graph_asset` (and every
+`@graph` inside it) gets a span of its own, `graph <name>`, from its first step's start to
+its last step's end, with `dagster.asset_keys` on a graph asset's. It is marked as an error
+if a step in it failed, and an inner `@op` without `@traced()` still counts towards its
+duration. Without `traced_executor()` there is no graph span. Either way,
 `@traced()` doesn't belong on a `@graph_asset`'s own decorated function --
 that function is a definition-time *composition* of other ops (it wires up
 which `@op` depends on which, called once at definition time), not a
@@ -264,7 +282,7 @@ that actually executes under the graph asset.
 - **No endpoint set.** Without `OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._TRACES_ENDPOINT`), spans are created but not sent, so nothing shows up in your backend.
 - **`OTEL_SDK_DISABLED=true`.** The decorators call your function as it is: no spans, no run tags.
 - **You already have a `TracerProvider`.** A run with several independent root steps is split across traces unless that provider uses `DeterministicRunIdGenerator`, see [Already have a `TracerProvider`](#already-have-a-tracerprovider).
-- **`@graph_asset`.** Its own function is not a step, so `@traced()` does not go on it, see [Not for `@graph_asset`](#not-for-graph_asset).
+- **`@graph_asset`.** Its own function is not a step, so `@traced()` does not go on it, and the graph's own span needs `traced_executor()`, see [Not for `@graph_asset`](#not-for-graph_asset).
 - **Dagster 1.9 and older.** Not supported, see [Compatibility](#compatibility).
 
 ## Configuration
@@ -424,7 +442,7 @@ security vulnerability goes to [SECURITY.md](SECURITY.md) instead. See
 - [ ] SigNoz verification ([#43](https://github.com/HirofumiTsuda/dagster-otel/issues/43))
 - [ ] User-supplied callback for custom span attributes ([#39](https://github.com/HirofumiTsuda/dagster-otel/issues/39))
 - [ ] `dagster.partition_key` span attribute for partitioned assets ([#36](https://github.com/HirofumiTsuda/dagster-otel/issues/36))
-- [ ] A span per `@graph_asset` / `@graph`, between the run span and its steps ([#139](https://github.com/HirofumiTsuda/dagster-otel/issues/139))
+- [x] A span per `@graph_asset` / `@graph`, between the run span and its steps ([#139](https://github.com/HirofumiTsuda/dagster-otel/issues/139))
 - [ ] Link only to upstream steps that are traced, under `traced_executor()` ([#141](https://github.com/HirofumiTsuda/dagster-otel/issues/141))
 - [ ] Correlate a `k8s_job_executor` step's trace with its Pod's Kubernetes events ([#135](https://github.com/HirofumiTsuda/dagster-otel/issues/135))
 - [x] Automated `k8s_job_executor` e2e CI job ([#34](https://github.com/HirofumiTsuda/dagster-otel/issues/34)) -- scheduled + on-demand, not per-PR (see the workflow's own comment for why)

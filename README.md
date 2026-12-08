@@ -22,14 +22,15 @@ third-party decorator, and without monkeypatching Dagster internals.
 ![Grafana: run metrics from dagster-prometheus-exporter next to traces from dagster-otel, then a cursor opens one trace and scrolls to its spans](https://raw.githubusercontent.com/HirofumiTsuda/dagster-otel/main/docs/images/combined-demo.gif)
 *One dashboard, two projects: run metrics from
 [dagster-prometheus-exporter](https://github.com/HirofumiTsuda/dagster-prometheus-exporter)
-and traces from this project. Opening a trace shows a dbt run as a `step → asset → check`
-tree. Run it yourself with the [combined demo](#combined-demo-this-project--dagster-prometheus-exporter).*
+and traces from this project. Opening a trace shows the run's own span, and under it a dbt
+step as a `step → asset → check` tree. Run it yourself with the
+[combined demo](#combined-demo-this-project--dagster-prometheus-exporter).*
 
 What you get in your tracing backend:
 
 - One span per op or asset step, named after the node Dagster runs, with the run, job, step and asset keys as attributes.
-- A step's span is the child of its upstream step's span, even when the steps run in different processes or on different nodes.
-- All the steps of a run share one trace, including the ones with no upstream. A step that depends on several others gets a link to each one beyond its parent.
+- All the steps of a run share one trace, including the ones with no upstream, even when the steps run in different processes or on different nodes.
+- By default a step's span is the child of its upstream step's span, and a step that depends on several others gets a link to each one beyond its parent. With [`traced_executor()`](#one-span-for-the-whole-run-optional) the run gets a span of its own and every step is its child, with a link to each upstream step.
 - A retry is linked to the attempt before it.
 - For `@dbt_assets`, a `step -> asset -> check` tree: one span per dbt model and per dbt test.
 - Sensor and schedule ticks get a span, and the run a tick launches nests under it.
@@ -71,6 +72,16 @@ dagster dev -f definitions.py
 
 That is all the set-up there is. There is no `@resource` to add and no root step to mark. Spans are sent only when an endpoint is set. See [Usage](#usage) for ops, dbt, sensors and schedules.
 
+Want one span for the whole run, with every step under it? Wrap your executor
+([details](#one-span-for-the-whole-run-optional)):
+
+```python
+from dagster import Definitions, multiprocess_executor
+from dagster_otel import traced_executor
+
+defs = Definitions(assets=[my_asset], executor=traced_executor(multiprocess_executor))
+```
+
 ## Usage
 
 ### Ops and assets
@@ -107,9 +118,11 @@ def my_job():
 ```
 
 Works across Dagster's `multiprocess` and `k8s_job_executor` executors: each step
-usually runs in its own process, sometimes on its own node, so trace context is
-propagated via Dagster's own run storage rather than in-process memory. See
-[docs/design.md](docs/design.md) for how, and what's verified vs. still assumed.
+usually runs in its own process, sometimes on its own node, so trace context reaches
+a step through Dagster's own run storage (run tags) rather than in-process memory. With
+[`traced_executor()`](#one-span-for-the-whole-run-optional) it is derived from the run id
+instead, and nothing is written. See [docs/design.md](docs/design.md) for how, and what's
+verified vs. still assumed.
 
 ### What the trace looks like
 
@@ -129,6 +142,23 @@ graph TD
 dependency it can't have as a second parent -- both relationships stay visible on
 the span, not just whichever upstream happened to be found first.
 
+With [`traced_executor()`](#one-span-for-the-whole-run-optional) the same graph has a span
+for the run, and every step is its child; what a step depends on is a `Link`, however many
+roots or upstreams it has:
+
+```mermaid
+graph TD
+    run[run] --> root_a[root_a]
+    run --> root_b[root_b]
+    run --> child_a[child_a]
+    run --> child_b[child_b]
+    run --> merge_op[merge_op]
+    root_a -.->|Link| child_a
+    root_b -.->|Link| child_b
+    root_a -.->|Link| merge_op
+    root_b -.->|Link| merge_op
+```
+
 ### One span for the whole run (optional)
 
 By default a step nests under its upstream step, and a run has no span of its own. Wrap
@@ -145,7 +175,8 @@ defs = Definitions(
 ```
 
 The run span covers the run from its start to its end, and it is the parent of every
-`@traced()` step -- however many roots the run has. A step's real dependencies are
+`@traced()` step -- however many roots the run has. It is named `run <job name>`; an
+implicit asset job (`__ASSET_JOB`) is named after its assets instead, `run <asset keys>`. A step's real dependencies are
 `Link`s to its upstream steps instead of parents. On `k8s_job_executor` that makes the
 time before a step's pod starts visible as the gap between the run span's start and the
 step's. The run span is a child of the external trace context if the run has one (see
@@ -180,10 +211,13 @@ def my_dbt_assets(context, dbt: DbtCliResource):
 ```
 
 In Jaeger, that's a real `step → asset → check` tree, not one opaque span for the
-whole `dbt build` -- the real jaffle_shop example below has 16 spans, 1 step + 3
-assets + 12 checks, each with the accurate duration dbt itself measured.
+whole `dbt build` -- the real jaffle_shop example below has 18 spans: the run, 1 step,
+3 assets with 12 checks (dbt tests) under it, and one separate Dagster `@asset_check`.
+Each has the accurate duration dbt itself measured.
 
-![A Jaeger trace showing jaffle_shop_dbt_assets nested into per-model and per-test spans](https://raw.githubusercontent.com/HirofumiTsuda/dagster-otel/main/docs/images/jaeger-trace-dbt.png)
+![A Jaeger trace: a run span on top, the jaffle_shop_dbt_assets step under it, and a span per dbt model and per dbt test below that](https://raw.githubusercontent.com/HirofumiTsuda/dagster-otel/main/docs/images/jaeger-trace-dbt.png)
+*The example uses `traced_executor()`, so the run span is on top. The empty stretch before
+the dbt step is the time its process took to start.*
 
 ### Sensors and schedules
 
@@ -380,7 +414,8 @@ security vulnerability goes to [SECURITY.md](SECURITY.md) instead. See
 - [x] Log/trace correlation via a public `logging.Filter` on `context.log`
 - [x] `traced_dbt()` for per-dbt-node (model/seed/test) spans
 - [x] `traced_sensor()` / `traced_schedule()` for tick evaluation
-- [x] Optional run-level root span with `traced_executor()` ([#136](https://github.com/HirofumiTsuda/dagster-otel/issues/136))
+- [x] Optional run-level root span with `traced_executor()` ([#136](https://github.com/HirofumiTsuda/dagster-otel/issues/136)),
+      whose steps write no run tags ([#138](https://github.com/HirofumiTsuda/dagster-otel/issues/138))
 - [x] External trace context nesting (`EXTERNAL_TRACE_CONTEXT_TAG_KEY`)
 - [x] Deterministic multi-root trace_id, so independent roots in the same run
       never land in separate traces
@@ -389,6 +424,9 @@ security vulnerability goes to [SECURITY.md](SECURITY.md) instead. See
 - [ ] SigNoz verification ([#43](https://github.com/HirofumiTsuda/dagster-otel/issues/43))
 - [ ] User-supplied callback for custom span attributes ([#39](https://github.com/HirofumiTsuda/dagster-otel/issues/39))
 - [ ] `dagster.partition_key` span attribute for partitioned assets ([#36](https://github.com/HirofumiTsuda/dagster-otel/issues/36))
+- [ ] A span per `@graph_asset` / `@graph`, between the run span and its steps ([#139](https://github.com/HirofumiTsuda/dagster-otel/issues/139))
+- [ ] Link only to upstream steps that are traced, under `traced_executor()` ([#141](https://github.com/HirofumiTsuda/dagster-otel/issues/141))
+- [ ] Correlate a `k8s_job_executor` step's trace with its Pod's Kubernetes events ([#135](https://github.com/HirofumiTsuda/dagster-otel/issues/135))
 - [x] Automated `k8s_job_executor` e2e CI job ([#34](https://github.com/HirofumiTsuda/dagster-otel/issues/34)) -- scheduled + on-demand, not per-PR (see the workflow's own comment for why)
 
 ## License

@@ -12,7 +12,9 @@ dev fixture of the same name (same author, same license, not vendored from anywh
 else -- see `jaffle_shop/README.md` for its own attribution notes).
 `dagster_workspace/definitions.py` wraps its `@dbt_assets` function with
 `traced_dbt()` (`dagster_otel.dbt`, see [Issue #8](https://github.com/HirofumiTsuda/dagster-otel/issues/8))
--- a child span per dbt node, not just one span for the whole step.
+-- a child span per dbt node, not just one span for the whole step. It also wraps the
+executor in `traced_executor()` ([Issue #136](https://github.com/HirofumiTsuda/dagster-otel/issues/136)),
+so each run has a span of its own with the dbt step under it.
 
 ## Setup
 
@@ -43,7 +45,8 @@ uv run dagster asset materialize -f examples/dagster_workspace/definitions.py --
 ```
 
 Open http://localhost:16686, select the `jaffle_shop_example` service, and you
-should see a `jaffle_shop_dbt_assets` span with one child span per dbt node
+should see a `run customers, raw_customers, stg_customers` span with a
+`jaffle_shop_dbt_assets` span under it, which has one child span per dbt node
 (`raw_customers`, `stg_customers`, `customers`, each with their own dbt test spans
 nested underneath) -- confirmed real, accurate durations per node, not zero-width
 markers (see Issue #8 / `docs/design.md`).
@@ -74,7 +77,7 @@ Tempo has no UI of its own to click through -- query its API instead:
 curl -s --get http://localhost:3200/api/search --data-urlencode 'q={}' | python3 -m json.tool
 ```
 
-Find the trace with `serviceStats.jaffle_shop_example.spanCount: 16`, then
+Find the trace with `serviceStats.jaffle_shop_example.spanCount: 18`, then
 `curl http://localhost:3200/api/traces/<traceID>` for the full span tree (same
 `step -> asset -> check` shape as the Jaeger case above, see `docs/design.md`).
 
@@ -136,7 +139,7 @@ only renders a single trace's span tree. Click a Trace ID to drill into the full
 waterfall.*
 
 ![Clicking a Trace ID from the table drills into the full waterfall view in Explore](../docs/images/tempo-trace-waterfall.png)
-*The same `step -> asset -> check` span tree as the Jaeger example above, this time
+*The same run span with its `step -> asset -> check` tree as the Jaeger example above, this time
 via Tempo.*
 
 ### Log correlation

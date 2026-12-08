@@ -10,12 +10,15 @@ verify-tracing skill against a real backend.
 
 import json
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from dagster import (
     AssetKey,
     DagsterInstance,
     Definitions,
+    DynamicOut,
+    DynamicOutput,
     ExecutorDefinition,
     ReexecutionOptions,
     asset,
@@ -298,7 +301,7 @@ def inner_graph(x: int) -> int:
 
 @graph_asset
 def my_graph_asset() -> int:
-    return inner_graph(g_transform(g_extract()))
+    return cast("int", inner_graph(g_transform(g_extract())))
 
 
 @asset
@@ -349,10 +352,12 @@ def test_a_graph_asset_gets_a_span_between_the_run_and_its_steps(
     ):
         assert graph_.start_time is not None and graph_.end_time is not None
         for step in steps:
-            assert by_name[step].start_time is not None and by_name[step].end_time is not None
-            assert graph_.start_time <= by_name[step].start_time
-            assert graph_.end_time >= by_name[step].end_time
+            step_span = by_name[step]
+            assert step_span.start_time is not None and step_span.end_time is not None
+            assert graph_.start_time <= step_span.start_time
+            assert graph_.end_time >= step_span.end_time
     assert run_span.start_time is not None and run_span.end_time is not None
+    assert graph_span.start_time is not None and graph_span.end_time is not None
     assert run_span.start_time <= graph_span.start_time
     assert run_span.end_time >= graph_span.end_time
 
@@ -399,3 +404,62 @@ def test_no_graph_span_without_the_run_span(spans: InMemorySpanExporter) -> None
     with DagsterInstance.ephemeral() as instance:
         plain_graph_job.execute_in_process(instance=instance, raise_on_error=False)
     assert not any(s.name.startswith("graph ") for s in spans.get_finished_spans())
+
+
+@op(out=DynamicOut())
+def fan_out():  # type: ignore[no-untyped-def]
+    for key in ("a", "b"):
+        yield DynamicOutput(1, mapping_key=key)
+
+
+@op
+@traced()
+def work(x: int) -> int:
+    return x
+
+
+@op
+@traced()
+def collect(xs: list[int]) -> int:
+    return len(xs)
+
+
+@graph
+def mapped_graph(x: int) -> int:
+    return work(x)
+
+
+@job(executor_def=traced_executor(in_process_executor))
+def dynamic_graph_job() -> None:
+    collect(fan_out().map(mapped_graph).collect())
+
+
+def get_dynamic_graph_job():  # type: ignore[no-untyped-def]
+    return dynamic_graph_job
+
+
+def test_a_dynamically_mapped_graph_shares_one_span(spans: InMemorySpanExporter) -> None:
+    """The graph path has no mapping key, so every mapped instance of a graph falls under
+    the same graph span, each step still telling itself apart by its `dagster.step_key`."""
+    _, success = _run(get_dynamic_graph_job)
+    assert success
+    finished = spans.get_finished_spans()
+    graph_spans = [s for s in finished if s.name == "graph mapped_graph"]
+    assert len(graph_spans) == 1
+    run_span = _by_name(spans)["run dynamic_graph_job"]
+    assert graph_spans[0].parent is not None
+    assert graph_spans[0].parent.span_id == _ctx(run_span).span_id
+
+    works = [s for s in finished if s.name == "work"]
+    assert sorted(str((s.attributes or {})["dagster.step_key"]) for s in works) == [
+        "mapped_graph.work[a]",
+        "mapped_graph.work[b]",
+    ]
+    for s in works:
+        assert s.parent is not None
+        assert s.parent.span_id == _ctx(graph_spans[0]).span_id
+
+    # The collecting step is outside the graph.
+    collect_span = _by_name(spans)["collect"]
+    assert collect_span.parent is not None
+    assert collect_span.parent.span_id == _ctx(run_span).span_id

@@ -50,15 +50,17 @@ given `@op`/`@asset` train users to expect bare use directly above this decorato
 
 import contextvars
 import inspect
-from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
+import logging
+from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Mapping
 from contextlib import contextmanager
 from functools import wraps
 from typing import Any, Generic, ParamSpec, Protocol, TypeVar, cast, overload
 
-from dagster import OpExecutionContext, get_dagster_logger
+from dagster import MultiPartitionKey, OpExecutionContext, get_dagster_logger
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.trace import Link
+from opentelemetry.util.types import AttributeValue
 
 from dagster_otel._dagster_compat import graph_instances
 from dagster_otel._logging import TraceContextFilter
@@ -120,8 +122,51 @@ class _TracedDecorator(Protocol):
     def __call__(self, func: Callable[P, R]) -> Callable[P, R]: ...
 
 
+logger = logging.getLogger(__name__)
+
+#: What `traced(attributes=...)` takes (Issue #39): called once with the step's context as
+#: the span opens, returning the extra attributes to put on it. `Any` rather than the
+#: `ExecutionContext` union so a callback can annotate the one context type its step has.
+SpanAttributes = Callable[[Any], Mapping[str, AttributeValue]]
+
+
+def _set_user_attributes(
+    span: trace.Span, context: ExecutionContext, attributes: SpanAttributes | None
+) -> None:
+    """Puts the attributes the user's callback returns on the span (Issue #39). A callback
+    that raises, or returns something that is not a mapping, costs the step its extra
+    attributes and a warning, never the step itself: telemetry does not fail a run."""
+    if attributes is None:
+        return
+    try:
+        span.set_attributes(dict(attributes(context)))
+    except Exception:
+        logger.warning(
+            "the `attributes` callback of @traced() failed; the span has no custom attributes",
+            exc_info=True,
+        )
+
+
+def _set_partition_attributes(span: trace.Span, op_context: OpExecutionContext) -> None:
+    """`dagster.partition_key` for a step that runs one partition, and the same per
+    dimension for a multi-dimensional one (Issue #36); `dagster.partition_key_range` for a
+    step that runs several at once (a single-run backfill). All `@public`. Nothing is set
+    for an unpartitioned step, not an empty string."""
+    if op_context.has_partition_key:
+        key = op_context.partition_key
+        span.set_attribute("dagster.partition_key", str(key))
+        if isinstance(key, MultiPartitionKey):
+            for dimension, dimension_key in key.keys_by_dimension.items():
+                span.set_attribute(f"dagster.partition_key.{dimension}", dimension_key)
+    elif op_context.has_partition_key_range:
+        key_range = op_context.partition_key_range
+        span.set_attribute("dagster.partition_key_range", f"{key_range.start}...{key_range.end}")
+
+
 @contextmanager
-def _traced_span(context: ExecutionContext, name: str | None) -> Generator[None, None, None]:
+def _traced_span(
+    context: ExecutionContext, name: str | None, attributes: SpanAttributes | None = None
+) -> Generator[None, None, None]:
     """Opens the step's span, and puts back what it changed in this process (Issue #85).
 
     `_open_span` activates the upstream's trace context (`_activate_trace_context`) and
@@ -145,7 +190,7 @@ def _traced_span(context: ExecutionContext, name: str | None) -> Generator[None,
     context_token = otel_context.attach(otel_context.get_current())
     run_id_token = _current_run_id.set(_current_run_id.get())
     try:
-        with _open_span(context, name):
+        with _open_span(context, name, attributes):
             yield
     finally:
         _current_run_id.reset(run_id_token)
@@ -153,7 +198,9 @@ def _traced_span(context: ExecutionContext, name: str | None) -> Generator[None,
 
 
 @contextmanager
-def _open_span(context: ExecutionContext, name: str | None) -> Generator[None, None, None]:
+def _open_span(
+    context: ExecutionContext, name: str | None, attributes: SpanAttributes | None = None
+) -> Generator[None, None, None]:
     # Issue #95: with no explicit span name, name the span after the node Dagster is
     # actually running, resolved here at run time -- not `func.__name__` at decoration
     # time, which `traced()` (applied underneath `@op`/`@asset`) can't correct for
@@ -340,6 +387,9 @@ def _open_span(context: ExecutionContext, name: str | None) -> Generator[None, N
         # ("Use context.op_execution_context.{attr} instead"), and on
         # OpExecutionContext it's just `self`.
         op_context = context.op_execution_context
+        # Issue #39: the user's attributes go on first, so a `dagster.*` key of the
+        # built-in ones below always reports what Dagster says, whatever the callback did.
+        _set_user_attributes(span, context, attributes)
         span.set_attribute("dagster.run_id", context.run.run_id)
         span.set_attribute("dagster.job_name", context.job_def.name)
         span.set_attribute("dagster.step_key", _own_step_key(context))
@@ -350,6 +400,7 @@ def _open_span(context: ExecutionContext, name: str | None) -> Generator[None, N
         asset_check_keys = sorted(k.to_user_string() for k in op_context.selected_asset_check_keys)
         if asset_check_keys:
             span.set_attribute("dagster.asset_check_keys", ",".join(asset_check_keys))
+        _set_partition_attributes(span, op_context)
 
         # Published unconditionally now, not just when this step turns out to have
         # no parent (the old subgraph-keyed design's behavior): every step publishes
@@ -428,7 +479,9 @@ def _idempotent(wrap: W) -> W:
     return cast(W, guarded)
 
 
-def _traced_decorator(span_name: str | None) -> _TracedDecorator:
+def _traced_decorator(
+    span_name: str | None, attributes: SpanAttributes | None = None
+) -> _TracedDecorator:
     """The actual `@traced(...)`-called-form decorator -- also what a bare `@traced`
     reduces to underneath (with `span_name=None`), see `traced()` below."""
 
@@ -458,14 +511,14 @@ def _traced_decorator(span_name: str | None) -> _TracedDecorator:
 
             @wraps(func)
             def inner(*args: Any, **kwargs: Any) -> Any:
-                with _traced_span(context_of(args), name):
+                with _traced_span(context_of(args), name, attributes):
                     yield from func(*args, **kwargs)
 
         elif inspect.iscoroutinefunction(func):
 
             @wraps(func)
             async def coroutine_inner(*args: Any, **kwargs: Any) -> Any:
-                with _traced_span(context_of(args), name):
+                with _traced_span(context_of(args), name, attributes):
                     return await func(*args, **kwargs)
 
             return coroutine_inner
@@ -473,7 +526,7 @@ def _traced_decorator(span_name: str | None) -> _TracedDecorator:
         elif inspect.isasyncgenfunction(func):
 
             async def traced_agen(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
-                with _traced_span(context_of(args), name):
+                with _traced_span(context_of(args), name, attributes):
                     async for item in func(*args, **kwargs):
                         yield item
 
@@ -506,7 +559,7 @@ def _traced_decorator(span_name: str | None) -> _TracedDecorator:
 
             @wraps(func)
             def inner(*args: Any, **kwargs: Any) -> Any:
-                with _traced_span(context_of(args), name):
+                with _traced_span(context_of(args), name, attributes):
                     return func(*args, **kwargs)
 
         return inner
@@ -519,8 +572,10 @@ def traced(func: Callable[P, Generator[Y, S, Rt]], /) -> Callable[P, Generator[Y
 @overload
 def traced(func: Callable[P, R], /) -> Callable[P, R]: ...
 @overload
-def traced(span_name: str | None = None) -> _TracedDecorator: ...
-def traced(span_name: Any = None) -> Any:
+def traced(
+    span_name: str | None = None, *, attributes: SpanAttributes | None = None
+) -> _TracedDecorator: ...
+def traced(span_name: Any = None, *, attributes: SpanAttributes | None = None) -> Any:
     """Wraps a Dagster op/asset compute function in an OTel span.
 
     Usable bare, like `@op`/`@asset` themselves:
@@ -557,9 +612,18 @@ def traced(span_name: Any = None) -> Any:
         not the Python function's name. Only meaningful with the called form
         (`@traced()`/`@traced("name")`) -- with bare `@traced`, this parameter instead
         receives the function being decorated (see module docstring).
+    :param attributes: A callback that adds attributes of your own to the span (Issue
+        #39): `traced(attributes=lambda context: {"my.source": "crm"})`. It is called once,
+        with the step's context, as the span opens, so it sees what the context knows
+        (config, partition, tags, resources), not what the function returns. For a value
+        known only once the function has run, set it inside the function:
+        `trace.get_current_span().set_attribute("my.row_count", n)`. The built-in
+        `dagster.*` attributes are set after yours and win on a clash. A callback that
+        raises costs the span its custom attributes and logs a warning; it never fails
+        the step. Called form only (`@traced(attributes=...)`).
     """
     if span_name is None or isinstance(span_name, str):
-        return _traced_decorator(span_name)
+        return _traced_decorator(span_name, attributes)
     # Bare `@traced` (no parens): span_name is actually the function itself.
     func = span_name
     return _traced_decorator(None)(func)

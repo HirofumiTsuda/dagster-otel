@@ -37,6 +37,10 @@ kubectl get pods   # expect 5 "dagster-step-<hash>" pods, all Completed
 # The same graph with a run-level root span (Issue #136):
 kubectl apply -f dev/kubernetes/runner-pod-run-span.yaml
 
+# A graph asset with a nested graph, and a dynamically mapped graph, each with a span of
+# its own under the run span (Issue #139):
+kubectl apply -f dev/kubernetes/runner-pod-graph.yaml
+
 # View traces:
 kubectl port-forward svc/jaeger 16686:16686
 # then open http://localhost:16686, service "k8s_e2e_test"
@@ -83,3 +87,7 @@ Teardown: `kind delete cluster --name dagster-otel-e2e`.
   graph again under `traced_executor(k8s_job_executor)`, so the trace is a run span with
   the 5 steps under it. This pod is the run worker, which emits the run span, so unlike
   `runner-pod.yaml` it has the `OTEL_*` variables itself.
+- `runner-pod-graph.yaml` -- the same run worker, for `k8s_e2e_graph_job` (a `@graph_asset`
+  with a nested `@graph`, then a downstream asset) and `k8s_e2e_mapped_graph_job` (a
+  dynamically mapped `@graph`), one after the other (Issue #139). The run worker emits the
+  graph spans; each step pod emits its own step span.

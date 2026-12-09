@@ -238,6 +238,117 @@ jobs:
           echo "$COUNTS" | grep -qx 'k8s_e2e_run_span_job 0' \
             || { echo "::error::the run-span run published trace context tags"; exit 1; }
 
+      # Issue #139: a span per @graph_asset / @graph (and per instance of a dynamically
+      # mapped graph), between the run span and its steps. The graph spans are emitted by
+      # the run worker pod, the steps by their own pods, and still have to meet in one trace.
+      - name: Run a graph asset job and a dynamically mapped graph job under traced_executor
+        run: |
+          kubectl apply -f dev/kubernetes/runner-pod-graph.yaml
+          kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/dagster-runner-graph --timeout=300s
+
+      - name: Assert the graph span trace shapes in Jaeger
+        run: |
+          kubectl port-forward svc/jaeger 16686:16686 &
+          PORT_FORWARD_PID=$!
+          for i in $(seq 1 15); do
+            curl -sf http://localhost:16686 > /dev/null && break
+            sleep 1
+          done
+
+          python3 <<'PYEOF'
+          import json
+          import sys
+          import time
+          import urllib.request
+
+          RUN_G = "run k8s_e2e_graph_job"
+          RUN_M = "run k8s_e2e_mapped_graph_job"
+          GA, INNER = "graph graph_asset_demo", "graph inner_graph"
+
+          # Issue #139. A graph asset, a graph nested in it, and the asset after it: run -> graph
+          # asset -> (extract, transform, inner graph -> load), with dependencies as Links.
+          expected_graph = {
+              RUN_G: frozenset(),
+              GA: frozenset({("CHILD_OF", RUN_G)}),
+              "extract": frozenset({("CHILD_OF", GA)}),
+              "transform": frozenset({("CHILD_OF", GA), ("FOLLOWS_FROM", "extract")}),
+              INNER: frozenset({("CHILD_OF", GA)}),
+              "load": frozenset({("CHILD_OF", INNER), ("FOLLOWS_FROM", "transform")}),
+              "after_graph_asset": frozenset({("CHILD_OF", RUN_G), ("FOLLOWS_FROM", "load")}),
+          }
+          # A dynamically mapped graph: one graph span per instance, each work step under its own.
+          # (`work` also links to the untraced `fan_out`, Issue #141, so Links are not compared.)
+          expected_mapped = {
+              RUN_M: ("CHILD_OF", None),
+              "graph mapped_graph[a]": ("CHILD_OF", RUN_M),
+              "graph mapped_graph[b]": ("CHILD_OF", RUN_M),
+              "mapped_graph.work[a]": ("CHILD_OF", "graph mapped_graph[a]"),
+              "mapped_graph.work[b]": ("CHILD_OF", "graph mapped_graph[b]"),
+              "collect": ("CHILD_OF", RUN_M),
+          }
+
+
+          def tag(span, key):
+              return next((t["value"] for t in span["tags"] if t["key"] == key), None)
+
+
+          def parent_of(span, spans):
+              parents = [
+                  spans[r["spanID"]]["operationName"]
+                  for r in span.get("references", [])
+                  if r["refType"] == "CHILD_OF"
+              ]
+              return parents[0] if parents else None
+
+
+          def find(predicate):
+              for _ in range(30):
+                  with urllib.request.urlopen(
+                      "http://localhost:16686/api/traces?service=k8s_e2e_test&limit=20"
+                  ) as resp:
+                      for trace in json.load(resp)["data"]:
+                          if predicate({s["operationName"] for s in trace["spans"]}):
+                              return trace
+                  time.sleep(2)
+              sys.exit("::error::the expected trace never showed up in Jaeger")
+
+
+          failures = []
+
+          trace = find(lambda names: names == set(expected_graph))
+          spans = {s["spanID"]: s for s in trace["spans"]}
+          for span in trace["spans"]:
+              name = span["operationName"]
+              got = frozenset(
+                  (r["refType"], spans[r["spanID"]]["operationName"]) for r in span.get("references", [])
+              )
+              if got != expected_graph[name]:
+                  failures.append(f"{name}: expected {sorted(expected_graph[name])}, got {sorted(got)}")
+
+          trace = find(lambda names: RUN_M in names)
+          spans = {s["spanID"]: s for s in trace["spans"]}
+          seen = {}
+          for span in trace["spans"]:
+              # A step is told apart by its step key (`work` runs twice), a graph or run by name.
+              key = tag(span, "dagster.step_key") or span["operationName"]
+              seen[key] = (parent_of(span, spans), tag(span, "dagster.mapping_key"))
+          if set(seen) != set(expected_mapped):
+              failures.append(f"mapped job spans: expected {sorted(expected_mapped)}, got {sorted(seen)}")
+          for key, (_, want_parent) in expected_mapped.items():
+              if key in seen and seen[key][0] != want_parent:
+                  failures.append(f"{key}: expected parent {want_parent}, got {seen[key][0]}")
+          for instance in ("a", "b"):
+              got = seen.get(f"graph mapped_graph[{instance}]", (None, None))[1]
+              if got != instance:
+                  failures.append(f"graph mapped_graph[{instance}]: dagster.mapping_key is {got!r}")
+
+          if failures:
+              sys.exit("::error::graph span trace shape mismatch:\n" + "\n".join(failures))
+          print("graph span trace shapes verified")
+          PYEOF
+
+          kill "$PORT_FORWARD_PID" 2>/dev/null || true
+
       - name: Dump pod state for debugging
         if: failure()
         run: |
@@ -246,6 +357,8 @@ jobs:
           kubectl logs dagster-runner --tail=200 || true
           echo "--- dagster-runner-run-span ---"
           kubectl logs dagster-runner-run-span --tail=200 || true
+          echo "--- dagster-runner-graph ---"
+          kubectl logs dagster-runner-graph --tail=200 || true
           for pod in $(kubectl get pods -o name | grep dagster-step); do
             echo "--- $pod ---"
             kubectl logs "$pod" --tail=100 || true

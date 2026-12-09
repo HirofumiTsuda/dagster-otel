@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: dagster-runner-graph
+spec:
+  serviceAccountName: dagster-runner
+  restartPolicy: Never
+  containers:
+    - name: runner
+      image: dagster-otel-k8s-e2e:latest
+      imagePullPolicy: Never
+      # The run worker (this pod) emits the run-level span (Issue #136) and the graph spans (Issue #139), so it needs the
+      # exporter settings too; step pods get theirs from run_config.yaml's env_vars.
+      env:
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://jaeger:4317
+        - name: OTEL_SERVICE_NAME
+          value: k8s_e2e_test
+      # Two jobs, one after the other, in the one run worker pod.
+      command:
+        - sh
+        - -c
+        - |
+          set -e
+          for job in k8s_e2e_graph_job k8s_e2e_mapped_graph_job; do
+            dagster job execute -f /workspace/k8s_e2e_job.py -j $job --config /workspace/run_config.yaml
+          done

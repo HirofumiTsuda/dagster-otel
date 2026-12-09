@@ -60,6 +60,7 @@ from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.trace import Link
 
+from dagster_otel._dagster_compat import graph_instances
 from dagster_otel._logging import TraceContextFilter
 from dagster_otel._propagation import (
     _TRACED_MARKER,
@@ -75,7 +76,6 @@ from dagster_otel._propagation import (
     publish_trace_context,
 )
 from dagster_otel._run_span import (
-    graph_instances,
     parent_span_context,
     run_span_enabled,
     step_span_context,

@@ -34,15 +34,20 @@ from collections.abc import Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from dagster import AssetKey, ExecutorDefinition
-from dagster._core.definitions.dependency import NodeHandle
 from dagster._core.events import DagsterEvent, DagsterEventType
 from dagster._core.executor.base import Executor
 from opentelemetry import trace
 from opentelemetry.trace import Link, SpanContext, Status, StatusCode, TraceFlags
 
+from dagster_otel._dagster_compat import (
+    GraphInstance,
+    asset_keys_of_graph,
+    graph_instances,
+    step_events,
+    step_is_traced,
+)
 from dagster_otel._propagation import (
     _find_external_carrier,
-    _step_is_traced,
     _upstream_step_keys,
     _walk_ancestor_runs,
     carrier_to_span_context,
@@ -88,45 +93,6 @@ def run_span_context(run_id: str, external: SpanContext | None = None) -> SpanCo
         is_remote=True,
         trace_flags=TraceFlags(TraceFlags.SAMPLED),
     )
-
-
-#: One enclosing graph of a step: its node path, and the mapping key of the instance of
-#: it the step belongs to (`None` unless the graph is dynamically mapped).
-GraphInstance = tuple[tuple[str, ...], "str | None"]
-
-
-def graph_instances(job_def: Any, step_handle: Any) -> list[GraphInstance]:
-    """The `@graph`s a step is inside, outermost first (Issue #139).
-
-    Every step inside a graph that is dynamically mapped (`dyn.map(my_graph)`) carries
-    that instance's mapping key (`my_graph.op[a]`), which is how the instances are told
-    apart. The same key also sits on a step that is itself the thing mapped inside a plain
-    graph, so whether a graph is mapped is read off the job definition
-    (`DependencyStructure.is_dynamic_mapped`) rather than guessed from the step key: the
-    key belongs to a graph once it or an enclosing graph is mapped.
-
-    Revisit if Dagster changes any of what this reads: `job_def.graph`,
-    `DependencyStructure.is_dynamic_mapped`, `GraphDefinition.node_named` and the step's
-    `handle`/`mapping_key` are not `@public`. Checked on 1.10 and 1.13 (the
-    verify-dagster-version-compat skill covers a new version). If one breaks, the
-    fallback is a span per graph, with a mapped graph's instances merged into one; both
-    sides call this function, so they still agree on the parent. A step carries a single
-    mapping key, so a mapped graph inside a mapped graph is one instance per outer key.
-    """
-    path = tuple(step_handle.node_handle.path)
-    key = getattr(step_handle, "mapping_key", None)
-    instances: list[GraphInstance] = []
-    try:
-        mapped = False
-        graph = job_def.graph
-        for depth in range(1, len(path)):
-            name = path[depth - 1]
-            mapped = mapped or graph.dependency_structure.is_dynamic_mapped(name)
-            instances.append((path[:depth], key if mapped else None))
-            graph = graph.node_named(name).definition
-    except Exception:  # noqa: BLE001 -- fall back to one span per graph, same on both sides
-        instances = [(path[:depth], None) for depth in range(1, len(path))]
-    return instances
 
 
 def graph_span_context(
@@ -203,7 +169,7 @@ def upstream_step_span_contexts(
     contexts = []
     for key in sorted(_upstream_step_keys(context)):
         # Issue #141: an upstream that is not traced has no span to link to.
-        if not _step_is_traced(context.job_def, step_context.execution_plan, key):
+        if not step_is_traced(context.job_def, step_context.execution_plan, key):
             continue
         run_id, attempt = context.run.run_id, retry_state.get_attempt_count(key)
         if key not in executed_here:
@@ -238,37 +204,6 @@ def _span_name_and_attributes(
     return f"run {run.job_name}", attributes
 
 
-_STEP_EVENT_TYPES = {
-    DagsterEventType.STEP_START,
-    DagsterEventType.STEP_SUCCESS,
-    DagsterEventType.STEP_FAILURE,
-    DagsterEventType.STEP_SKIPPED,
-    DagsterEventType.STEP_UP_FOR_RETRY,
-}
-
-
-def _asset_keys_of_graph(asset_layer: Any, name: str) -> list[str]:
-    """The asset keys of the `@graph_asset` named `name`, if it is one. `AssetLayer` maps
-    the graph's own node to its `AssetsDefinition` from 1.11 on (`get_assets_def_for_node`);
-    before, only the nodes inside it are mapped (`assets_defs_by_node_handle`). The keys
-    are a nicety on the span, never worth a failed run.
-
-    Revisit when the `dagster >= 1.10` floor reaches 1.11: the `assets_defs_by_node_handle`
-    branch is only for 1.10, and goes with it.
-    """
-    try:
-        lookup = getattr(asset_layer, "get_assets_def_for_node", None)
-        if lookup is not None:
-            assets_defs = [lookup(NodeHandle(name, None))]
-        else:
-            by_handle = getattr(asset_layer, "assets_defs_by_node_handle", {})
-            assets_defs = [d for h, d in by_handle.items() if h.path[0] == name]
-        return sorted({k.to_user_string() for d in assets_defs if d is not None for k in d.keys})
-    except Exception:  # noqa: BLE001
-        logger.debug("could not look up the asset keys of graph %s", name, exc_info=True)
-        return []
-
-
 def _emit_graph_spans(
     instance: Any, job_def: Any, run_id: str, external: SpanContext | None
 ) -> None:
@@ -289,20 +224,16 @@ def _emit_graph_spans(
     many thousands.
     """
     graphs: dict[GraphInstance, dict[str, Any]] = {}
-    for entry in instance.all_logs(run_id, of_type=_STEP_EVENT_TYPES):
-        event = entry.dagster_event
-        if event is None or event.step_handle is None:
-            continue
-        handle = event.step_handle
-        enclosing = graph_instances(job_def, handle)
+    for event in step_events(instance, run_id):
+        enclosing = graph_instances(job_def, event.step_handle)
         for depth, graph_instance in enumerate(enclosing):
             graph = graphs.setdefault(
                 graph_instance,
                 {"start": None, "end": 0.0, "failed": False, "parents": enclosing[:depth]},
             )
             if event.event_type == DagsterEventType.STEP_START:
-                graph["start"] = min(graph["start"] or entry.timestamp, entry.timestamp)
-            graph["end"] = max(graph["end"], entry.timestamp)
+                graph["start"] = min(graph["start"] or event.timestamp, event.timestamp)
+            graph["end"] = max(graph["end"], event.timestamp)
             graph["failed"] = graph["failed"] or event.event_type == DagsterEventType.STEP_FAILURE
 
     tracer = get_tracer("dagster_otel")
@@ -314,7 +245,7 @@ def _emit_graph_spans(
         if mapping_key is not None:
             attributes["dagster.mapping_key"] = mapping_key
         if len(path) == 1:
-            keys = _asset_keys_of_graph(job_def.asset_layer, path[0])
+            keys = asset_keys_of_graph(job_def.asset_layer, path[0])
             if keys:
                 attributes["dagster.asset_keys"] = ",".join(keys)
         parent = parent_span_context(run_id, graph["parents"], external)

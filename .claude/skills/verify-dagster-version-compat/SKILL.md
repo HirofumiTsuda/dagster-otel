@@ -61,6 +61,11 @@ dependent steps is fine), check:
   riskiest surface (not `@public`), and the one most likely to silently change shape
   across a Dagster release rather than raise.
 
+The reads for the graph spans and the traced-upstream check (`_dagster_compat.py`, Issues
+#139/#141) are already checked by a test, so run it in the scratch venv instead of by hand:
+`.venv-candidate/bin/python -m pytest tests/test_dagster_internals.py`. It reads each one
+with `strict=True`, so a Dagster change fails it rather than falling back to a quieter trace.
+
 ## 3. Run the full verify-tracing checks against this venv
 
 Same steps as the `verify-tracing` skill (Jaeger, multiprocess job/asset run, span

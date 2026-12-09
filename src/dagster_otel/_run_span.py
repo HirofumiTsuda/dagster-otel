@@ -22,7 +22,9 @@ run span is a child of that context and the whole run shares its trace_id.
 Known limits, all of the "the run worker itself died" kind: if the run worker is
 killed (OOM, node loss) the run span is never ended, so never exported, and the steps
 that did run point at a parent that isn't there. `execute_in_process()` ignores the
-job's executor, so it emits no run span, and its steps are parented as before.
+job's executor, so it emits no run span, and its steps are parented as before. The graph
+spans (Issue #139) are emitted when the run ends, so they share the first limit and a graph
+is not visible while its run is going; see `_emit_graph_spans`.
 """
 
 from __future__ import annotations
@@ -101,6 +103,14 @@ def graph_instances(job_def: Any, step_handle: Any) -> list[GraphInstance]:
     graph, so whether a graph is mapped is read off the job definition
     (`DependencyStructure.is_dynamic_mapped`) rather than guessed from the step key: the
     key belongs to a graph once it or an enclosing graph is mapped.
+
+    Revisit if Dagster changes any of what this reads: `job_def.graph`,
+    `DependencyStructure.is_dynamic_mapped`, `GraphDefinition.node_named` and the step's
+    `handle`/`mapping_key` are not `@public`. Checked on 1.10 and 1.13 (the
+    verify-dagster-version-compat skill covers a new version). If one breaks, the
+    fallback is a span per graph, with a mapped graph's instances merged into one; both
+    sides call this function, so they still agree on the parent. A step carries a single
+    mapping key, so a mapped graph inside a mapped graph is one instance per outer key.
     """
     path = tuple(step_handle.node_handle.path)
     key = getattr(step_handle, "mapping_key", None)
@@ -237,7 +247,11 @@ def _asset_keys_of_graph(asset_layer: Any, name: str) -> list[str]:
     """The asset keys of the `@graph_asset` named `name`, if it is one. `AssetLayer` maps
     the graph's own node to its `AssetsDefinition` from 1.11 on (`get_assets_def_for_node`);
     before, only the nodes inside it are mapped (`assets_defs_by_node_handle`). The keys
-    are a nicety on the span, never worth a failed run."""
+    are a nicety on the span, never worth a failed run.
+
+    Revisit when the `dagster >= 1.10` floor reaches 1.11: the `assets_defs_by_node_handle`
+    branch is only for 1.10, and goes with it.
+    """
     try:
         lookup = getattr(asset_layer, "get_assets_def_for_node", None)
         if lookup is not None:
@@ -262,6 +276,13 @@ def _emit_graph_spans(
     ends, so the times are the steps' own (an event's receipt time here would trail the
     step's start), and a graph none of whose steps ran (a retry that skipped it) has no
     span. Every instance of a dynamically mapped graph gets its own span, `graph name[key]`.
+
+    Revisit if either of these starts to matter. The spans are emitted once, when the run
+    ends, so a graph is not visible while the run is still going, and none is if the run
+    worker dies (the same limit as the run span's). And it reads every step event of the
+    run back from the event log in one call, which is fine for a run of hundreds of steps
+    but would want paging, or tracking from the executor's own event stream, for a run of
+    many thousands.
     """
     graphs: dict[GraphInstance, dict[str, Any]] = {}
     for entry in instance.all_logs(run_id, of_type=_STEP_EVENT_TYPES):

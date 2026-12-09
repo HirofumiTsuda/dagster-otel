@@ -74,7 +74,7 @@ from opentelemetry import trace
 from opentelemetry.trace import NonRecordingSpan, Span, Status, StatusCode
 
 from dagster_otel._setup import _sdk_disabled, get_tracer
-from dagster_otel._tracing import _idempotent, traced
+from dagster_otel._tracing import SpanAttributes, _idempotent, traced
 from dagster_otel._types import AssetOrOpExecutionContext
 
 _TRACER_NAME = "dagster_otel.dbt"
@@ -171,6 +171,7 @@ def _emit_check_span(event: DbtCheckEvent, duration_seconds: float, parent: Span
 
 def _traced_dbt_decorator(
     span_name: str | None,
+    attributes: SpanAttributes | None = None,
 ) -> Callable[[DbtComputeFn[C, P, Y]], DbtComputeFn[C, P, Y]]:
     """The actual `@traced_dbt(...)`-called-form decorator -- also what a bare
     `@traced_dbt` reduces to underneath (with `span_name=None`), see `traced_dbt()`
@@ -184,7 +185,7 @@ def _traced_dbt_decorator(
     def wrapper(func: DbtComputeFn[C, P, Y]) -> DbtComputeFn[C, P, Y]:
         # Reuses traced()'s own generator-handling branch entirely -- the step's own
         # span, propagation, dagster.* attributes, log filter: all of it, unmodified.
-        traced_func = traced(span_name)(func)
+        traced_func = traced(span_name, attributes=attributes)(func)
 
         @wraps(func)
         def inner(context: C, *args: P.args, **kwargs: P.kwargs) -> Generator[Y, None, None]:
@@ -230,9 +231,9 @@ def _traced_dbt_decorator(
 def traced_dbt(func: DbtComputeFn[C, P, Y], /) -> DbtComputeFn[C, P, Y]: ...
 @overload
 def traced_dbt(
-    span_name: str | None = None,
+    span_name: str | None = None, *, attributes: SpanAttributes | None = None
 ) -> Callable[[DbtComputeFn[C, P, Y]], DbtComputeFn[C, P, Y]]: ...
-def traced_dbt(span_name: Any = None) -> Any:
+def traced_dbt(span_name: Any = None, *, attributes: SpanAttributes | None = None) -> Any:
     """Like `traced()`, plus a child span per dbt node (model/seed/test/etc.),
     keyed by the real Dagster asset_key/check_name dbt's build already produces --
     see module docstring for why this is a separate decorator, not folded into
@@ -268,9 +269,11 @@ def traced_dbt(span_name: Any = None) -> Any:
         `@traced_dbt`, this parameter instead receives the function being decorated
         (see `traced()`'s module docstring for the same shape). See `traced()`'s own
         docstring for `span_name` itself.
+    :param attributes: Passed through to `traced()`: a callback adding attributes of your
+        own to the step's span (Issue #39). The per-dbt-node spans are not given them.
     """
     if span_name is None or isinstance(span_name, str):
-        return _traced_dbt_decorator(span_name)
+        return _traced_dbt_decorator(span_name, attributes)
     # Bare `@traced_dbt` (no parens): span_name is actually the function itself.
     func = span_name
     return _traced_dbt_decorator(None)(func)

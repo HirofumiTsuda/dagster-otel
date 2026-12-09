@@ -172,6 +172,10 @@ def make_context(
         get_step_execution_context=lambda: step_execution_context,
         selected_asset_keys=frozenset(AssetKey(k) for k in (asset_keys or [])),
         selected_asset_check_keys=frozenset(),
+        # An unpartitioned step (Issue #36); the real partitioned cases run through Dagster
+        # itself, in tests/test_partition_key.py.
+        has_partition_key=False,
+        has_partition_key_range=False,
     )
     context.op_execution_context = context
     return context  # type: ignore[return-value]

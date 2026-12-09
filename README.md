@@ -124,6 +124,49 @@ a step through Dagster's own run storage (run tags) rather than in-process memor
 instead, and nothing is written. See [docs/design.md](docs/design.md) for how, and what's
 verified vs. still assumed.
 
+### What is on a span
+
+Every step span carries which run, job, step and attempt it belongs to, and, when they apply, which assets and which partition:
+
+| Attribute | Value |
+| --- | --- |
+| `dagster.run_id`, `dagster.job_name`, `dagster.step_key`, `dagster.retry_number` | the run, job, step and attempt |
+| `dagster.asset_keys`, `dagster.asset_check_keys` | comma-separated, sorted; absent for an op that is neither |
+| `dagster.partition_key` | the partition a step runs, for a partitioned asset or op. A multi-dimensional key renders as Dagster does (`2024-01-02\|us`) |
+| `dagster.partition_key.<dimension>` | the same, one attribute per dimension of a multi-dimensional key, to filter on one of them |
+| `dagster.partition_key_range` | `start...end`, for a step that runs several partitions at once (a single-run backfill) |
+
+A step with no partition has no `dagster.partition_*` attribute, not an empty one.
+
+#### Your own attributes
+
+Pass `attributes=` to add some of your own, with a function that takes the step's context and returns a dict:
+
+```python
+@asset
+@traced(attributes=lambda context: {"my.source": "crm", "my.run": context.run_id})
+def customers(context): ...
+
+@dbt_assets(manifest=...)
+@traced_dbt(attributes=lambda context: {"my.team": "analytics"})
+def my_dbt_assets(context, dbt: DbtCliResource): ...
+```
+
+It is called once, as the span opens, so it sees what the context knows (config, tags, partition, resources) and not what the function returns. A value you only have afterwards goes on the span from inside the function:
+
+```python
+from opentelemetry import trace
+
+@asset
+@traced()
+def customers():
+    rows = load()
+    trace.get_current_span().set_attribute("my.row_count", len(rows))
+    return rows
+```
+
+The built-in `dagster.*` attributes are set after yours and win on a clash. A callback that raises, or returns something that is not a dict, loses the span its custom attributes and logs a warning (logger `dagster_otel._tracing`); it never fails the step. A value OpenTelemetry cannot hold is dropped by it with a warning. With `traced_dbt()`, only the step's span gets them, not the per-model spans.
+
 ### What the trace looks like
 
 The actual trace shape for a multi-root, fan-in graph (`root_a`/`root_b` independent,
@@ -440,8 +483,8 @@ security vulnerability goes to [SECURITY.md](SECURITY.md) instead. See
 - [x] Configurable OTLP transport (`grpc` / `http/protobuf`)
 - [x] Jaeger and Grafana Tempo verified end-to-end
 - [ ] SigNoz verification ([#43](https://github.com/HirofumiTsuda/dagster-otel/issues/43))
-- [ ] User-supplied callback for custom span attributes ([#39](https://github.com/HirofumiTsuda/dagster-otel/issues/39))
-- [ ] `dagster.partition_key` span attribute for partitioned assets ([#36](https://github.com/HirofumiTsuda/dagster-otel/issues/36))
+- [x] User-supplied callback for custom span attributes ([#39](https://github.com/HirofumiTsuda/dagster-otel/issues/39))
+- [x] `dagster.partition_key` span attribute for partitioned assets ([#36](https://github.com/HirofumiTsuda/dagster-otel/issues/36))
 - [x] A span per `@graph_asset` / `@graph`, between the run span and its steps ([#139](https://github.com/HirofumiTsuda/dagster-otel/issues/139))
 - [x] Link only to upstream steps that are traced, under `traced_executor()` ([#141](https://github.com/HirofumiTsuda/dagster-otel/issues/141))
 - [ ] Correlate a `k8s_job_executor` step's trace with its Pod's Kubernetes events ([#135](https://github.com/HirofumiTsuda/dagster-otel/issues/135))

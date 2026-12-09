@@ -42,6 +42,7 @@ from opentelemetry.trace import Link, SpanContext, Status, StatusCode, TraceFlag
 
 from dagster_otel._propagation import (
     _find_external_carrier,
+    _step_is_traced,
     _upstream_step_keys,
     _walk_ancestor_runs,
     carrier_to_span_context,
@@ -184,7 +185,7 @@ def _attempts_in_run(instance: Any, run_id: str, step_key: str) -> int:
 def upstream_step_span_contexts(
     context: ExecutionContext, external: SpanContext | None
 ) -> list[SpanContext]:
-    """The span of the attempt that finished each step this one depends on, sorted by
+    """The span of the attempt that finished each traced step this one depends on, sorted by
     step key so the Links come out in a stable order. None are looked up in anything
     another step wrote.
 
@@ -201,6 +202,9 @@ def upstream_step_span_contexts(
     executed_here = set(step_context.execution_plan.step_keys_to_execute)
     contexts = []
     for key in sorted(_upstream_step_keys(context)):
+        # Issue #141: an upstream that is not traced has no span to link to.
+        if not _step_is_traced(context.job_def, step_context.execution_plan, key):
+            continue
         run_id, attempt = context.run.run_id, retry_state.get_attempt_count(key)
         if key not in executed_here:
             # `PastExecutionState.parent_state` is typed `object` (no cycles in a NamedTuple).

@@ -198,7 +198,7 @@ run links back to the run it retried.
 
 - **No run tags are written.** In this mode a step publishes nothing: its own span id,
   its parent and its Links are all derived from the run id, the step key and the attempt.
-  A Link to an upstream step that is not `@traced()` points at a span that does not exist.
+  A step links only to the upstream steps that are `@traced()` (or `traced_dbt()`): an untraced one has no span to link to. The one case it cannot see is an upstream that is `@traced()` but runs with `OTEL_SDK_DISABLED=true` in its own process: it emits no span, so a Link to it points at nothing.
 - **It runs in the run worker**, so that process needs the same `OTEL_*` settings the
   steps have. With `K8sRunLauncher`, that means the run pod's environment, not only the
   step pods'.
@@ -443,7 +443,7 @@ security vulnerability goes to [SECURITY.md](SECURITY.md) instead. See
 - [ ] User-supplied callback for custom span attributes ([#39](https://github.com/HirofumiTsuda/dagster-otel/issues/39))
 - [ ] `dagster.partition_key` span attribute for partitioned assets ([#36](https://github.com/HirofumiTsuda/dagster-otel/issues/36))
 - [x] A span per `@graph_asset` / `@graph`, between the run span and its steps ([#139](https://github.com/HirofumiTsuda/dagster-otel/issues/139))
-- [ ] Link only to upstream steps that are traced, under `traced_executor()` ([#141](https://github.com/HirofumiTsuda/dagster-otel/issues/141))
+- [x] Link only to upstream steps that are traced, under `traced_executor()` ([#141](https://github.com/HirofumiTsuda/dagster-otel/issues/141))
 - [ ] Correlate a `k8s_job_executor` step's trace with its Pod's Kubernetes events ([#135](https://github.com/HirofumiTsuda/dagster-otel/issues/135))
 - [x] Automated `k8s_job_executor` e2e CI job ([#34](https://github.com/HirofumiTsuda/dagster-otel/issues/34)) -- scheduled + on-demand, not per-PR (see the workflow's own comment for why)
 

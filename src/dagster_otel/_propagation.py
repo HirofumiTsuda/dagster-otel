@@ -76,7 +76,8 @@ a genuine root: every step derives the same trace_id deterministically from
 """
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from dagster import DagsterInstance, DagsterRun, get_dagster_logger
 from dagster._core.storage.runs.schema import RunTagsTable
@@ -136,6 +137,52 @@ def _walk_ancestor_runs(instance: DagsterInstance, run_id: str | None) -> list[D
         runs.append(run)
         run_id = run.parent_run_id
     return runs
+
+
+#: Set on every wrapper `traced()`/`traced_dbt()` return (Issue #96), so a function
+#: that's already traced isn't wrapped again. One marker shared by both: an explicit
+#: `@traced()` on a `@dbt_assets` body (one coarse span) must also stop an outer
+#: `traced_dbt()`, and vice versa. `functools.wraps` copies `__dict__`, so a
+#: third-party decorator stacked on a traced function carries the marker too, which
+#: is what we want: the function inside is still traced exactly once.
+_TRACED_MARKER = "__dagster_otel_traced__"
+
+
+def _is_traced(func: Callable[..., Any]) -> bool:
+    return getattr(func, _TRACED_MARKER, False) is True
+
+
+def _step_is_traced(job_def: Any, execution_plan: Any, step_key: str) -> bool:
+    """Whether the step `step_key` runs a function `traced()`/`traced_dbt()` wrapped, so
+    that a span exists for a `Link` to point at (Issue #141). Read off the job definition
+    every process of the run imports: the step's node, by its handle, and that node's
+    compute function (`DecoratedOpFunction.decorated_fn`, the function `@op`/`@asset`/
+    `@multi_asset` was given). The same path serves a plain op, an asset, a multi-asset,
+    an asset check, an op inside a `@graph`/`@graph_asset`, and a dynamically mapped step
+    (whose handle has no mapping key).
+
+    When it cannot tell, it says yes: a Link to a span that turns out not to exist is
+    better than a dependency that silently has none. Not covered: a step that is
+    `@traced()` but runs with `OTEL_SDK_DISABLED=true` in its own process emits no span,
+    and nothing here can know that.
+
+    Revisit if Dagster changes any of what this reads (none of it is `@public`):
+    `ExecutionPlan.get_step_by_key`, `ExecutionStep.node_handle`, `GraphDefinition.
+    node_named`, `OpDefinition.compute_fn` and `DecoratedOpFunction.decorated_fn`. Checked
+    on 1.10 and 1.13.
+    """
+    try:
+        graph = job_def.graph
+        node_def: Any = graph
+        for name in execution_plan.get_step_by_key(step_key).node_handle.path:
+            node_def = graph.node_named(name).definition
+            graph = node_def
+        compute_fn = getattr(node_def, "compute_fn", None)
+        if compute_fn is None:
+            return True
+        return _is_traced(getattr(compute_fn, "decorated_fn", compute_fn))
+    except Exception:  # noqa: BLE001 -- fall back to linking
+        return True
 
 
 def _own_step_key(context: ExecutionContext) -> str:

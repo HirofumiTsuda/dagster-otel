@@ -62,8 +62,10 @@ from opentelemetry.trace import Link
 
 from dagster_otel._logging import TraceContextFilter
 from dagster_otel._propagation import (
+    _TRACED_MARKER,
     _activate_trace_context,
     _ancestor_runs,
+    _is_traced,
     _own_step_key,
     _seed_run_root_context,
     carrier_to_span_context,
@@ -397,19 +399,6 @@ class _run_in_context(Generic[T]):  # noqa: N801 -- used like a function, `await
                 send_value, thrown = (yield yielded), None
             except BaseException as exc:  # noqa: BLE001 -- forwarded into the coroutine
                 send_value, thrown = None, exc
-
-
-#: Set on every wrapper `traced()`/`traced_dbt()` return (Issue #96), so a function
-#: that's already traced isn't wrapped again. One marker shared by both: an explicit
-#: `@traced()` on a `@dbt_assets` body (one coarse span) must also stop an outer
-#: `traced_dbt()`, and vice versa. `functools.wraps` copies `__dict__`, so a
-#: third-party decorator stacked on a traced function carries the marker too, which
-#: is what we want: the function inside is still traced exactly once.
-_TRACED_MARKER = "__dagster_otel_traced__"
-
-
-def _is_traced(func: Callable[..., Any]) -> bool:
-    return getattr(func, _TRACED_MARKER, False) is True
 
 
 W = TypeVar("W", bound=Callable[[Any], Any])

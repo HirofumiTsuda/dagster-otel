@@ -15,6 +15,7 @@ from typing import cast
 import pytest
 from dagster import (
     AssetKey,
+    AssetOut,
     DagsterInstance,
     Definitions,
     DynamicOut,
@@ -28,6 +29,7 @@ from dagster import (
     graph_asset,
     in_process_executor,
     job,
+    multi_asset,
     multiprocess_executor,
     op,
     reconstructable,
@@ -503,3 +505,161 @@ def test_a_mapped_op_inside_a_plain_graph_does_not_split_the_graph(
     for s in works:
         assert s.parent is not None
         assert s.parent.span_id == _ctx(graph_spans[0]).span_id
+
+
+# --- Issue #141: Links only to upstream steps that are traced -------------------------
+
+
+def _link_targets(spans: InMemorySpanExporter, step: str) -> set[int]:
+    return {link.context.span_id for link in _by_name(spans)[step].links}
+
+
+@op
+def plain_upstream() -> int:  # not @traced(): has no span of its own
+    return 1
+
+
+@op
+@traced()
+def traced_upstream() -> int:
+    return 2
+
+
+@op
+@traced()
+def joins(a: int, b: int) -> int:
+    return a + b
+
+
+@job(executor_def=traced_executor(in_process_executor))
+def untraced_upstream_job() -> None:
+    joins(plain_upstream(), traced_upstream())
+
+
+def get_untraced_upstream_job():  # type: ignore[no-untyped-def]
+    return untraced_upstream_job
+
+
+def test_an_op_links_only_to_traced_upstreams(spans: InMemorySpanExporter) -> None:
+    _, success = _run(get_untraced_upstream_job)
+    assert success
+    assert "plain_upstream" not in _by_name(spans)
+    assert _link_targets(spans, "joins") == {_ctx(_by_name(spans)["traced_upstream"]).span_id}
+
+
+@asset
+def plain_asset() -> int:
+    return 1
+
+
+@multi_asset(outs={"plain_multi_a": AssetOut(), "plain_multi_b": AssetOut()})
+def plain_multi_asset() -> tuple[int, int]:
+    return 1, 2
+
+
+@asset
+@traced()
+def traced_asset() -> int:
+    return 2
+
+
+@asset
+@traced()
+def joins_assets(plain_asset: int, traced_asset: int, plain_multi_a: int) -> int:
+    return plain_asset + traced_asset + plain_multi_a
+
+
+def get_untraced_assets_job():  # type: ignore[no-untyped-def]
+    return Definitions(
+        assets=[plain_asset, plain_multi_asset, traced_asset, joins_assets],
+        jobs=[
+            define_asset_job(
+                "untraced_assets_job", executor_def=traced_executor(in_process_executor)
+            )
+        ],
+    ).resolve_job_def("untraced_assets_job")
+
+
+def test_an_asset_links_only_to_traced_upstreams(spans: InMemorySpanExporter) -> None:
+    """A plain `@asset` and a plain `@multi_asset` upstream have no span; the traced
+    `@asset` does, and its Link stays."""
+    _, success = _run(get_untraced_assets_job)
+    assert success
+    assert _link_targets(spans, "joins_assets") == {_ctx(_by_name(spans)["traced_asset"]).span_id}
+
+
+@op
+def plain_graph_op() -> int:
+    return 1
+
+
+@graph_asset
+def graph_asset_of_plain_ops() -> int:
+    return plain_graph_op()
+
+
+@asset
+@traced()
+def after_plain_graph_asset(graph_asset_of_plain_ops: int) -> int:
+    return graph_asset_of_plain_ops
+
+
+def get_plain_graph_asset_job():  # type: ignore[no-untyped-def]
+    return Definitions(
+        assets=[graph_asset_of_plain_ops, after_plain_graph_asset],
+        jobs=[
+            define_asset_job(
+                "plain_graph_asset_job", executor_def=traced_executor(in_process_executor)
+            )
+        ],
+    ).resolve_job_def("plain_graph_asset_job")
+
+
+def test_an_op_inside_a_graph_asset_is_checked_too(spans: InMemorySpanExporter) -> None:
+    _, success = _run(get_plain_graph_asset_job)
+    assert success
+    assert not _link_targets(spans, "after_plain_graph_asset")
+    # The graph span is there regardless: it comes from the run, not from `@traced()`.
+    assert "graph graph_asset_of_plain_ops" in _by_name(spans)
+
+
+def test_a_dynamically_mapped_step_links_only_to_traced_upstreams(
+    spans: InMemorySpanExporter,
+) -> None:
+    """`work[a]`'s upstream is the untraced `fan_out`; `collect`'s are the traced `work`s."""
+    _, success = _run(get_dynamic_graph_job)
+    assert success
+    finished = spans.get_finished_spans()
+    for work_span in (s for s in finished if s.name == "work"):
+        assert not work_span.links
+    work_ids = {_ctx(s).span_id for s in finished if s.name == "work"}
+    assert _link_targets(spans, "collect") == work_ids
+
+
+def test_a_retry_run_does_not_link_to_an_untraced_upstream_either(
+    spans: InMemorySpanExporter,
+) -> None:
+    """The upstream that was not re-run belongs to the parent run; the check does not
+    depend on it being in this run."""
+    with DagsterInstance.ephemeral() as instance:
+        first = execute_job(reconstructable(get_untraced_then_failing_job), instance=instance)
+        assert not first.success
+        spans.clear()
+        execute_job(
+            reconstructable(get_untraced_then_failing_job),
+            instance=instance,
+            reexecution_options=ReexecutionOptions.from_failure(first.run_id, instance),
+        )
+    ids = {s.name: _ctx(s).span_id for s in spans.get_finished_spans()}
+    assert "plain_upstream" not in ids
+    boom_span = next(s for s in spans.get_finished_spans() if s.name == "boom")
+    assert not boom_span.links
+
+
+@job(executor_def=traced_executor(in_process_executor))
+def untraced_then_failing_job() -> None:
+    boom(plain_upstream())
+
+
+def get_untraced_then_failing_job():  # type: ignore[no-untyped-def]
+    return untraced_then_failing_job

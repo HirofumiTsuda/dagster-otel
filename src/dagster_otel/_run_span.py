@@ -22,15 +22,19 @@ run span is a child of that context and the whole run shares its trace_id.
 Known limits, all of the "the run worker itself died" kind: if the run worker is
 killed (OOM, node loss) the run span is never ended, so never exported, and the steps
 that did run point at a parent that isn't there. `execute_in_process()` ignores the
-job's executor, so it emits no run span, and its steps are parented as before.
+job's executor, so it emits no run span, and its steps are parented as before. The graph
+spans (Issue #139) are emitted when the run ends, so they share the first limit and a graph
+is not visible while its run is going; see `_emit_graph_spans`.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
+import logging
+from collections.abc import Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from dagster import AssetKey, ExecutorDefinition
+from dagster._core.definitions.dependency import NodeHandle
 from dagster._core.events import DagsterEvent, DagsterEventType
 from dagster._core.executor.base import Executor
 from opentelemetry import trace
@@ -45,6 +49,7 @@ from dagster_otel._propagation import (
 from dagster_otel._setup import (
     _current_run_id,
     _forced_span_id,
+    _graph_span_id,
     _sdk_disabled,
     _span_id_from_run_id,
     _step_span_id,
@@ -60,6 +65,8 @@ if TYPE_CHECKING:
     from dagster._core.execution.step_dependency_config import StepDependencyConfig
 
     from dagster_otel._types import ExecutionContext
+
+logger = logging.getLogger(__name__)
 
 #: At most this many asset keys go in the span *name* of an implicit asset job
 #: (`__ASSET_JOB`), which would otherwise be the same unhelpful name for every
@@ -80,6 +87,67 @@ def run_span_context(run_id: str, external: SpanContext | None = None) -> SpanCo
         is_remote=True,
         trace_flags=TraceFlags(TraceFlags.SAMPLED),
     )
+
+
+#: One enclosing graph of a step: its node path, and the mapping key of the instance of
+#: it the step belongs to (`None` unless the graph is dynamically mapped).
+GraphInstance = tuple[tuple[str, ...], "str | None"]
+
+
+def graph_instances(job_def: Any, step_handle: Any) -> list[GraphInstance]:
+    """The `@graph`s a step is inside, outermost first (Issue #139).
+
+    Every step inside a graph that is dynamically mapped (`dyn.map(my_graph)`) carries
+    that instance's mapping key (`my_graph.op[a]`), which is how the instances are told
+    apart. The same key also sits on a step that is itself the thing mapped inside a plain
+    graph, so whether a graph is mapped is read off the job definition
+    (`DependencyStructure.is_dynamic_mapped`) rather than guessed from the step key: the
+    key belongs to a graph once it or an enclosing graph is mapped.
+
+    Revisit if Dagster changes any of what this reads: `job_def.graph`,
+    `DependencyStructure.is_dynamic_mapped`, `GraphDefinition.node_named` and the step's
+    `handle`/`mapping_key` are not `@public`. Checked on 1.10 and 1.13 (the
+    verify-dagster-version-compat skill covers a new version). If one breaks, the
+    fallback is a span per graph, with a mapped graph's instances merged into one; both
+    sides call this function, so they still agree on the parent. A step carries a single
+    mapping key, so a mapped graph inside a mapped graph is one instance per outer key.
+    """
+    path = tuple(step_handle.node_handle.path)
+    key = getattr(step_handle, "mapping_key", None)
+    instances: list[GraphInstance] = []
+    try:
+        mapped = False
+        graph = job_def.graph
+        for depth in range(1, len(path)):
+            name = path[depth - 1]
+            mapped = mapped or graph.dependency_structure.is_dynamic_mapped(name)
+            instances.append((path[:depth], key if mapped else None))
+            graph = graph.node_named(name).definition
+    except Exception:  # noqa: BLE001 -- fall back to one span per graph, same on both sides
+        instances = [(path[:depth], None) for depth in range(1, len(path))]
+    return instances
+
+
+def graph_span_context(
+    run_id: str, instance: GraphInstance, external: SpanContext | None = None
+) -> SpanContext:
+    """The context of the span of one instance of a `@graph`/`@graph_asset` (Issue #139)."""
+    return SpanContext(
+        trace_id=run_span_context(run_id, external).trace_id,
+        span_id=_graph_span_id(run_id, *instance),
+        is_remote=True,
+        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+    )
+
+
+def parent_span_context(
+    run_id: str, enclosing: Sequence[GraphInstance], external: SpanContext | None = None
+) -> SpanContext:
+    """What a step, or a graph, whose enclosing graphs are `enclosing` (outermost first)
+    parents under: the innermost graph's span, or the run span when it is not in one."""
+    if enclosing:
+        return graph_span_context(run_id, enclosing[-1], external)
+    return run_span_context(run_id, external)
 
 
 def run_span_enabled(context: ExecutionContext) -> bool:
@@ -166,6 +234,101 @@ def _span_name_and_attributes(
     return f"run {run.job_name}", attributes
 
 
+_STEP_EVENT_TYPES = {
+    DagsterEventType.STEP_START,
+    DagsterEventType.STEP_SUCCESS,
+    DagsterEventType.STEP_FAILURE,
+    DagsterEventType.STEP_SKIPPED,
+    DagsterEventType.STEP_UP_FOR_RETRY,
+}
+
+
+def _asset_keys_of_graph(asset_layer: Any, name: str) -> list[str]:
+    """The asset keys of the `@graph_asset` named `name`, if it is one. `AssetLayer` maps
+    the graph's own node to its `AssetsDefinition` from 1.11 on (`get_assets_def_for_node`);
+    before, only the nodes inside it are mapped (`assets_defs_by_node_handle`). The keys
+    are a nicety on the span, never worth a failed run.
+
+    Revisit when the `dagster >= 1.10` floor reaches 1.11: the `assets_defs_by_node_handle`
+    branch is only for 1.10, and goes with it.
+    """
+    try:
+        lookup = getattr(asset_layer, "get_assets_def_for_node", None)
+        if lookup is not None:
+            assets_defs = [lookup(NodeHandle(name, None))]
+        else:
+            by_handle = getattr(asset_layer, "assets_defs_by_node_handle", {})
+            assets_defs = [d for h, d in by_handle.items() if h.path[0] == name]
+        return sorted({k.to_user_string() for d in assets_defs if d is not None for k in d.keys})
+    except Exception:  # noqa: BLE001
+        logger.debug("could not look up the asset keys of graph %s", name, exc_info=True)
+        return []
+
+
+def _emit_graph_spans(
+    instance: Any, job_def: Any, run_id: str, external: SpanContext | None
+) -> None:
+    """One span per `@graph`/`@graph_asset` that ran a step in this run (Issue #139),
+    between the run span and the steps, nested like the graphs are.
+
+    A graph is not a step, so nothing runs "as" it: it is the span from the first to the
+    last event of any step under it. Those are read from the run's event log when the run
+    ends, so the times are the steps' own (an event's receipt time here would trail the
+    step's start), and a graph none of whose steps ran (a retry that skipped it) has no
+    span. Every instance of a dynamically mapped graph gets its own span, `graph name[key]`.
+
+    Revisit if either of these starts to matter. The spans are emitted once, when the run
+    ends, so a graph is not visible while the run is still going, and none is if the run
+    worker dies (the same limit as the run span's). And it reads every step event of the
+    run back from the event log in one call, which is fine for a run of hundreds of steps
+    but would want paging, or tracking from the executor's own event stream, for a run of
+    many thousands.
+    """
+    graphs: dict[GraphInstance, dict[str, Any]] = {}
+    for entry in instance.all_logs(run_id, of_type=_STEP_EVENT_TYPES):
+        event = entry.dagster_event
+        if event is None or event.step_handle is None:
+            continue
+        handle = event.step_handle
+        enclosing = graph_instances(job_def, handle)
+        for depth, graph_instance in enumerate(enclosing):
+            graph = graphs.setdefault(
+                graph_instance,
+                {"start": None, "end": 0.0, "failed": False, "parents": enclosing[:depth]},
+            )
+            if event.event_type == DagsterEventType.STEP_START:
+                graph["start"] = min(graph["start"] or entry.timestamp, entry.timestamp)
+            graph["end"] = max(graph["end"], entry.timestamp)
+            graph["failed"] = graph["failed"] or event.event_type == DagsterEventType.STEP_FAILURE
+
+    tracer = get_tracer("dagster_otel")
+    # Outer graphs first, so a parent is always started before its children.
+    for graph_instance in sorted(graphs, key=lambda g: len(g[0])):
+        path, mapping_key = graph_instance
+        graph = graphs[graph_instance]
+        attributes = {"dagster.run_id": run_id, "dagster.graph": ".".join(path)}
+        if mapping_key is not None:
+            attributes["dagster.mapping_key"] = mapping_key
+        if len(path) == 1:
+            keys = _asset_keys_of_graph(job_def.asset_layer, path[0])
+            if keys:
+                attributes["dagster.asset_keys"] = ",".join(keys)
+        parent = parent_span_context(run_id, graph["parents"], external)
+        token = _forced_span_id.set(_graph_span_id(run_id, path, mapping_key))
+        try:
+            span = tracer.start_span(
+                f"graph {path[-1]}" + ("" if mapping_key is None else f"[{mapping_key}]"),
+                context=trace.set_span_in_context(trace.NonRecordingSpan(parent)),
+                attributes=attributes,
+                start_time=int((graph["start"] or graph["end"]) * 1e9),
+            )
+        finally:
+            _forced_span_id.reset(token)
+        if graph["failed"]:
+            span.set_status(Status(StatusCode.ERROR, "a step failed"))
+        span.end(end_time=int(graph["end"] * 1e9))
+
+
 class _TracedExecutor(Executor):
     def __init__(self, inner: Executor) -> None:
         self._inner = inner
@@ -240,6 +403,15 @@ class _TracedExecutor(Executor):
             if step_failed:
                 span.set_status(Status(StatusCode.ERROR, "a step failed"))
         finally:
+            try:
+                _emit_graph_spans(
+                    instance,
+                    job_def,
+                    run.run_id,
+                    carrier_to_span_context(external_carrier) if external_carrier else None,
+                )
+            except Exception:  # noqa: BLE001 -- tracing must not fail the run
+                logger.warning("could not emit graph spans", exc_info=True)
             span.end()
 
 

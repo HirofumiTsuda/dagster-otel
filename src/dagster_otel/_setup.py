@@ -70,6 +70,17 @@ def _span_id_from_run_id(run_id: str) -> int:
     return _derived_span_id("run", run_id)
 
 
+def _graph_span_id(run_id: str, graph_path: tuple[str, ...], mapping_key: str | None = None) -> int:
+    """Deterministic span_id for a `@graph`/`@graph_asset` of a run (Issue #139), from its
+    node path (`("outer", "inner")`) and, for an instance of a dynamically mapped graph,
+    its mapping key: a step finds its parent graph span from its own handle, and the run
+    worker emits that span under the same id."""
+    name = ".".join(graph_path)
+    return _derived_span_id(
+        "graph", run_id, name if mapping_key is None else f"{name}[{mapping_key}]"
+    )
+
+
 def _step_span_id(run_id: str, step_key: str, attempt: int) -> int:
     """Deterministic span_id for one attempt of one step of a run (Issue #138): what lets
     a step build a `Link` to another step's span without that step having published

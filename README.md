@@ -36,6 +36,15 @@ What you get in your tracing backend:
 - Sensor and schedule ticks get a span, and the run a tick launches nests under it.
 - Log lines written through `context.log` carry the span's `trace_id` and `span_id`, for a logger that reads them.
 
+## The family
+
+| Project | Does |
+| --- | --- |
+| **dagster-otel** (this one) | Traces: a span per op/asset step, and log lines that carry the trace id, with an explicit `@traced()` decorator. |
+| [`opentelemetry-instrumentation-dagster`](https://github.com/HirofumiTsuda/opentelemetry-instrumentation-dagster) | The same traces with no `@traced()` in your code: it applies `dagster-otel` to your decorators for you. |
+| [`dagster-prometheus-exporter`](https://github.com/HirofumiTsuda/dagster-prometheus-exporter) | Metrics: run counts and durations, schedules and sensors, asset status. It polls Dagster's GraphQL API, so it needs no change to your pipeline. |
+| [`dagster-access-gate`](https://github.com/HirofumiTsuda/dagster-access-gate) | Who did what: an audit log and role-based access control for Dagster OSS, as a reverse proxy in front of `dagster-webserver`. The user comes from your SSO login (JWT/OIDC), and Dagster is not changed. |
+
 ## Table of Contents
 
 - [Quick start](#quick-start)

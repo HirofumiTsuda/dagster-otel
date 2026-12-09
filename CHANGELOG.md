@@ -4,6 +4,23 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.8.0](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.8.0) - 2026-12-09
+
+### Added
+
+- **A span per `@graph_asset` / `@graph` under `traced_executor()`** ([#139](https://github.com/HirofumiTsuda/dagster-otel/issues/139)). A trace now reads `run -> graph asset -> inner graph -> op`: each graph that ran a step gets a `graph <name>` span between the run span and its steps, nested like the graphs are, with `dagster.asset_keys` on a graph asset's and an error status if a step in it failed. Each instance of a dynamically mapped graph (`.map(my_graph)`) gets its own, `graph my_graph[a]`, with `dagster.mapping_key`. The run worker emits them when the run ends, from the step events in the event log, so their times are the steps' own, and a step finds its parent from its own node handle, so nothing is published. Checked on `multiprocess_executor` and `k8s_job_executor` against Jaeger, and added to the k8s e2e workflow. Nothing changes unless you wrap the executor.
+- **`dagster.partition_key` on the span of a partitioned step** ([#36](https://github.com/HirofumiTsuda/dagster-otel/issues/36)). A multi-dimensional key renders as Dagster does (`2024-01-02|us`) and also gets one `dagster.partition_key.<dimension>` attribute per dimension, to filter on one of them. A step that runs several partitions at once (a single-run backfill) gets `dagster.partition_key_range` (`start...end`) instead. An unpartitioned step gets none.
+- **`traced(attributes=...)` and `traced_dbt(attributes=...)`** ([#39](https://github.com/HirofumiTsuda/dagster-otel/issues/39)). A function that takes the step's context and returns a dict of attributes of your own, called once as the span opens. A value you only have after the function ran goes on the span from inside it, with `trace.get_current_span().set_attribute(...)`. The built-in `dagster.*` attributes are set after yours and win on a clash; a callback that raises, or returns something that is not a dict, costs the span its custom attributes and logs a warning, and never fails the step.
+
+### Fixed
+
+- **Under `traced_executor()`, a step no longer links to an upstream step that is not traced** ([#141](https://github.com/HirofumiTsuda/dagster-otel/issues/141)). The `Link` pointed at a span that does not exist, which a backend shows as an unresolvable link. It is read off the upstream's compute function in the job definition, for an op, an asset, a multi-asset, an op inside a graph asset and a dynamically mapped step, and `traced_dbt()` counts as traced. When it cannot tell, it keeps the `Link`. An upstream that is `@traced()` but runs with `OTEL_SDK_DISABLED=true` in its own process still emits no span, and a `Link` to it points at nothing.
+
+### Changed
+
+- The reads of Dagster that are not `@public` API, for the graph spans and the traced-upstream check, now live in one module, `_dagster_compat.py`, with a test that fails when a Dagster release changes one of them. If one does break at run time, dagster-otel falls back to a plainer trace and logs a warning once per process, instead of staying silent ([#150](https://github.com/HirofumiTsuda/dagster-otel/pull/150)). The older reads are tracked in [#151](https://github.com/HirofumiTsuda/dagster-otel/issues/151).
+- The README intro and the PyPI description mention observability ([#146](https://github.com/HirofumiTsuda/dagster-otel/pull/146)).
+
 ## [0.7.0](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.7.0) - 2026-12-08
 
 ### Added

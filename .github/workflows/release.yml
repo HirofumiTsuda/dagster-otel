@@ -3,9 +3,15 @@ name: Release
 # Triggered by pushing a version tag (vX.Y.Z), not on every push to main -- publishing
 # to PyPI is a one-way action (a version, once uploaded, can be yanked but never fully
 # deleted/reused), so it's a deliberate, separate step from CI, not automatic.
+#
+# A manual run (workflow_dispatch) builds the package and publishes it to TestPyPI instead,
+# as a dry run of the publication (the build, the "testpypi" environment, the trusted
+# publisher on test.pypi.org). A version can be uploaded to TestPyPI only once, so a dry run
+# of a version that is already there fails; bump to a .devN version for another try.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -22,7 +28,25 @@ jobs:
           name: dist
           path: dist/
 
+  testpypi:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: dist
+          path: dist/
+
+      - uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
   publish:
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     environment: pypi

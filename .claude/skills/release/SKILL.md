@@ -10,6 +10,12 @@ trusted publishing). A version cannot be re-uploaded once published, so every
 step that publishes waits for the user's explicit go-ahead. Merging the bump PR
 and pushing the tag are two separate asks.
 
+`gh workflow run release.yml --ref main` (a manual run) builds the package and
+publishes it to TestPyPI, as a dry run of the publication. It is for a change to
+`release.yml` or to the packaging, not for every release: a version goes to
+TestPyPI once, so a second dry run of the same version fails (use a `.devN`
+version). The same exists for opentelemetry-instrumentation-dagster.
+
 ## Steps
 
 1. **Bump PR.** Branch `chore/bump-version-X.Y.Z`. Edit `CHANGELOG.md` (a new

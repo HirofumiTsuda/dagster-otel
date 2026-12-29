@@ -18,6 +18,12 @@ version). The same exists for opentelemetry-instrumentation-dagster.
 
 ## Steps
 
+Before step 1, check the scheduled runs, which no commit or PR shows:
+`gh run list --branch main --event schedule -L 30`. A failure there (CodeQL,
+the k8s e2e) is reported to the user before anything is bumped. Also list the
+open Dependabot alerts and say whether any reaches users of the package or
+only `uv.lock`.
+
 1. **Bump PR.** Branch `chore/bump-version-X.Y.Z`. Edit `CHANGELOG.md` (a new
    `## [X.Y.Z](.../releases/tag/vX.Y.Z) - <date>` section above the previous
    one; `Added` / `Changed` / `Fixed`, plus the limits of anything new) and
@@ -26,6 +32,11 @@ version). The same exists for opentelemetry-instrumentation-dagster.
    `Bump version to X.Y.Z (#issue, ...)`. A feature that changes nothing for
    users who do not opt in is a minor bump.
 
+   End the section with `### Thanks`, naming every external contributor with
+   the issue or PR they did, including someone whose PR was reworked or
+   replaced. Check `git log vPREV..HEAD --format='%an'` and the closed PRs,
+   since the git author name is often not the GitHub handle.
+
 2. **Merge** once CI is green, only when the user says so (squash, title ending
    in the PR number).
 
@@ -33,7 +44,8 @@ version). The same exists for opentelemetry-instrumentation-dagster.
    commit, then push it:
    `git tag -a vX.Y.Z -m "vX.Y.Z" <sha> && git push origin vX.Y.Z`.
    Watch the `Release` run until `build` and `publish` succeed, then confirm
-   `https://pypi.org/pypi/dagster-otel/json` reports the new version.
+   `https://pypi.org/pypi/dagster-otel/json` reports the new version. The JSON is cached, so it can show the
+   previous version for a few minutes. Check again before calling it a failure.
 
 4. **GitHub Release.** `gh release create vX.Y.Z --verify-tag --latest` with the
    CHANGELOG section as the notes and a final
@@ -42,6 +54,13 @@ version). The same exists for opentelemetry-instrumentation-dagster.
 5. **Check the companion package.** See below. This is part of the release, not
    an afterthought: report what you found to the user before saying the release
    is done.
+
+6. **Follow up and look back.** Reply on issues that were waiting for the
+   release, and tell contributors their change shipped. Then record the release
+   in the maintainer's working notes (`TODO.md`, untracked), with two lines of
+   looking back: what went wrong or was redone, and what to change in this
+   skill or in how the notes are drafted. Change the skill when the answer is
+   a step.
 
 ## Companion check: opentelemetry-instrumentation-dagster
 

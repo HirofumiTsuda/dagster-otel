@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.1](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.9.1) - 2026-12-30
+
+### Fixed
+
+- **Under `traced_executor()`, a run is now sampled or not as a whole** ([#172](https://github.com/HirofumiTsuda/dagster-otel/issues/172)). With a parent-based sampler such as `parentbased_traceidratio`, a run that was sampled out still exported its step and graph spans, without their run span, and the ratio had no effect on them. They now follow the same decision as the run span, so expect fewer spans at the same ratio. A custom sampler that decides by the span's name or attributes can still answer differently for the run span and its steps.
+
 ## [0.9.0](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.9.0) - 2026-12-29
 
 ### Added

@@ -66,6 +66,7 @@ from dagster_otel._setup import (
     _step_span_id,
     _trace_id_from_run_id,
     configure,
+    current_sampler,
     get_tracer,
 )
 
@@ -89,6 +90,30 @@ _MAX_ASSET_KEYS_IN_NAME = 3
 RunAttributes = Callable[[Any], Mapping[str, AttributeValue]]
 
 
+def _run_trace_flags(trace_id: int, external: SpanContext | None) -> TraceFlags:
+    """Whether the run span is sampled, asked again (Issue #172). A step only builds its
+    parent from ids, so it puts the same question to the sampler that the run span's
+    start did: the same trace_id and the same parent, `external` or none. A parent-based
+    sampler believes this flag, so a fixed "sampled" kept the steps of a sampled-out run.
+
+    The built-in samplers decide by the trace_id and the parent alone. One that also
+    looks at the span's name or attributes may answer differently here, where neither
+    is known.
+    """
+    sampler = current_sampler()
+    if sampler is None:
+        return TraceFlags(TraceFlags.SAMPLED)
+    parent = None
+    if external is not None:
+        parent = trace.set_span_in_context(trace.NonRecordingSpan(external))
+    try:
+        sampled = sampler.should_sample(parent, trace_id, "run").decision.is_sampled()
+    except Exception:  # noqa: BLE001 -- tracing must not fail the run
+        logger.warning("the sampler failed; treating the run as sampled", exc_info=True)
+        sampled = True
+    return TraceFlags(TraceFlags.SAMPLED if sampled else TraceFlags.DEFAULT)
+
+
 def run_span_context(run_id: str, external: SpanContext | None = None) -> SpanContext:
     """The context every step of `run_id` uses as its parent: the run span's.
 
@@ -100,7 +125,7 @@ def run_span_context(run_id: str, external: SpanContext | None = None) -> SpanCo
         trace_id=trace_id,
         span_id=_span_id_from_run_id(run_id),
         is_remote=True,
-        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+        trace_flags=_run_trace_flags(trace_id, external),
     )
 
 
@@ -108,11 +133,12 @@ def graph_span_context(
     run_id: str, instance: GraphInstance, external: SpanContext | None = None
 ) -> SpanContext:
     """The context of the span of one instance of a `@graph`/`@graph_asset` (Issue #139)."""
+    run = run_span_context(run_id, external)
     return SpanContext(
-        trace_id=run_span_context(run_id, external).trace_id,
+        trace_id=run.trace_id,
         span_id=_graph_span_id(run_id, *instance),
         is_remote=True,
-        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+        trace_flags=run.trace_flags,
     )
 
 
@@ -141,11 +167,12 @@ def step_span_context(
     what a `Link` to that step points at, and what the step's own span is created with:
     both come from the same derivation, so nothing has to be published for the link to
     find its target."""
+    run = run_span_context(run_id, external)
     return SpanContext(
-        trace_id=run_span_context(run_id, external).trace_id,
+        trace_id=run.trace_id,
         span_id=_step_span_id(run_id, step_key, attempt),
         is_remote=True,
-        trace_flags=TraceFlags(TraceFlags.SAMPLED),
+        trace_flags=run.trace_flags,
     )
 
 

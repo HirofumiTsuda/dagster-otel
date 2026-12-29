@@ -1918,6 +1918,20 @@ OTLP branch spans, warnings, mutual exclusion) and `tests/test_run_span.py` (cal
 receives the real run, run-span-only scope, built-in precedence, failing callback,
 SDK-disabled skip, `configured()` survival).
 
+## A run is sampled or not as a whole (Issue #172)
+
+A step builds its parent, the run span, from ids alone, and a `SpanContext` also says
+whether that parent was sampled. It was fixed to "sampled". A parent-based sampler
+believes it, so a run the ratio had dropped still exported every step span, each pointing
+at a parent that was never sent, and the ratio had no effect on steps.
+
+The flag is now asked from the configured sampler with what the run span's start used:
+the same trace_id, and the same parent (the external context, or none). The built-in
+samplers decide by those two alone, so every process gets the same answer and nothing is
+written to run tags. A sampler that also reads the span's name or attributes can answer
+differently. Every process of a run needs the same sampler settings, as it needs the
+same exporter settings.
+
 ## License
 
 MIT -- matches [dagster-prometheus-exporter](https://github.com/HirofumiTsuda/dagster-prometheus-exporter)

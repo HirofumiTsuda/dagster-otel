@@ -34,6 +34,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
 from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
+from opentelemetry.sdk.trace.sampling import Sampler
 from opentelemetry.util.types import AttributeValue
 
 #: Set by _propagation.py's _seed_run_root_context(), immediately before starting a
@@ -256,6 +257,13 @@ def get_tracer(name: str) -> trace.Tracer:
     proxy that follows a global provider installed later.
     """
     return _tracer_for(name, _Settings.tracer_provider)
+
+
+def current_sampler() -> Sampler | None:
+    """The sampler of the provider `get_tracer()` uses, or None if it has none to read
+    (not an SDK `TracerProvider`)."""
+    provider: object = _Settings.tracer_provider or trace.get_tracer_provider()
+    return getattr(provider, "sampler", None)
 
 
 def _warn_if_run_traces_will_split(provider: object) -> None:

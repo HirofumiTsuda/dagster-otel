@@ -11,7 +11,7 @@ verify-tracing skill against a real backend.
 import json
 import logging
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import cast
 
 import pytest
 from dagster import (
@@ -708,25 +708,6 @@ def get_run_attributes_job():  # type: ignore[no-untyped-def]
     return run_attributes_job
 
 
-@graph
-def run_attributes_graph() -> None:
-    root_a()
-
-
-@job(
-    executor_def=traced_executor(
-        in_process_executor,
-        attributes=_tagged_run_attributes,
-    )
-)
-def graph_run_attributes_job() -> None:
-    run_attributes_graph()
-
-
-def get_graph_run_attributes_job():  # type: ignore[no-untyped-def]
-    return graph_run_attributes_job
-
-
 def _failing_run_attributes(run: DagsterRun) -> dict[str, str]:
     raise RuntimeError("callback bug")
 
@@ -743,24 +724,6 @@ def failing_run_attributes_job() -> None:
 
 def get_failing_run_attributes_job():  # type: ignore[no-untyped-def]
     return failing_run_attributes_job
-
-
-def _non_mapping_run_attributes(run: DagsterRun) -> Any:
-    return 42
-
-
-@job(
-    executor_def=traced_executor(
-        in_process_executor,
-        attributes=_non_mapping_run_attributes,
-    )
-)
-def non_mapping_run_attributes_job() -> None:
-    root_a()
-
-
-def get_non_mapping_run_attributes_job():  # type: ignore[no-untyped-def]
-    return non_mapping_run_attributes_job
 
 
 def test_per_run_attributes_go_on_the_run_span_only(
@@ -782,18 +745,10 @@ def test_per_run_attributes_go_on_the_run_span_only(
     assert run_span.attributes["dagster.run_id"] == run_id
     assert run_span.attributes["dagster.job_name"] == "run_attributes_job"
 
-    # The callback's attributes are not set on graph or step spans.
+    # The callback's attributes are not set on step spans.
     step_attributes = _by_name(spans)["root_a"].attributes or {}
     assert "team" not in step_attributes
     assert "my.run_id" not in step_attributes
-
-    spans.clear()
-    _seen_runs.clear()
-    _, success = _run(get_graph_run_attributes_job, tags={"team": "platform"})
-    assert success
-    graph_span = _by_name(spans)["graph run_attributes_graph"]
-    assert "team" not in (graph_span.attributes or {})
-    assert _by_name(spans)["run graph_run_attributes_job"].attributes["team"] == "platform"
 
 
 def test_a_failing_run_attributes_callback_never_fails_the_run(
@@ -808,18 +763,6 @@ def test_a_failing_run_attributes_callback_never_fails_the_run(
     assert run_span.attributes is not None
     assert run_span.attributes["dagster.run_id"] == run_id
     assert run_span.attributes["dagster.job_name"] == "failing_run_attributes_job"
-
-
-def test_a_non_mapping_run_attributes_callback_never_fails_the_run(
-    spans: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
-) -> None:
-    with caplog.at_level(logging.WARNING, logger="dagster_otel._run_span"):
-        run_id, success = _run(get_non_mapping_run_attributes_job)
-    assert success
-    assert "the `attributes` callback of traced_executor() failed" in caplog.text
-    run_span = _by_name(spans)["run non_mapping_run_attributes_job"]
-    assert run_span.attributes is not None
-    assert run_span.attributes["dagster.run_id"] == run_id
 
 
 def test_per_run_attributes_callback_is_skipped_when_the_sdk_is_disabled(

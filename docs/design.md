@@ -1857,23 +1857,14 @@ Costs, accepted:
 
 ## Root trace attributes (Issue #161, 2026-12-29)
 
-Issue #161 asked for deployment-level metadata such as
-`deployment.environment.name` on the root trace, without hard-wiring specific
-attribute names into the library. The root run span already carries the built-in
-`dagster.*` span attributes, and callers need two generic layers on top of them:
-deployment-wide resource attributes, and per-run attributes for values that vary
-between runs (for example run tags).
+Issue #161 asked for deployment metadata on the root trace without hard-wiring
+attribute names. Two generic layers cover it: process-wide resource attributes and a
+per-run callback on the root run span.
 
 ### Resource attributes
 
-Deployment metadata belongs on the OpenTelemetry `Resource`, so every span from the
-provider -- run, graph and step -- carries it automatically, and the library stays
-generic.
-
-Resource attributes live on the `TracerProvider`'s immutable `Resource`, not on an
-individual span: `OTEL_RESOURCE_ATTRIBUTES`/`OTEL_SERVICE_NAME` were previously the
-only way to set them without replacing the provider. `configure()` now also accepts
-`resource_attributes=`:
+`OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME` already set resource attributes via
+env; `configure(resource_attributes=...)` adds the in-code path:
 
 ```python
 dagster_otel.configure(
@@ -1884,17 +1875,26 @@ dagster_otel.configure(
 )
 ```
 
-`configure()` passes a plain dict of the values to `Resource.create()`, so the SDK's
-standard attributes (`telemetry.sdk.*`, `service.instance.id`) and env-derived
-attributes remain; code values win on a key clash, just as explicit attributes passed
-to `Resource.create()` take precedence over env-derived ones. Both the
-no-exporter and OTLP-exporter branches construct their provider with that same
-`Resource`, and every span the provider creates in the process -- run, graph and step
--- carries the attributes automatically.
+`configure()` passes a plain dict to `Resource.create()`, so SDK defaults and
+env-derived attributes remain and code values win on clashes. Both provider branches
+(no exporter and OTLP) share that `Resource`, and every span the provider creates --
+run, graph and step -- carries the attributes.
 
-This is deliberately process/deployment-scoped rather than per-run: resource
-attributes cannot be changed once the provider exists. Per-run values go on the root
-run span through the `attributes=` callback added to `traced_executor()`:
+Resource scope and failure modes:
+
+- The resource belongs to the process-wide provider: call `configure(...)` before the
+  first `@traced()` call in **every process** that should carry it (e.g. at the top of
+  the module defining `Definitions`). A step subprocess that never calls it gets no
+  code-only attributes.
+- If a provider is already installed or was passed earlier, its resource cannot be
+  changed; `configure(resource_attributes=...)` logs a warning and does nothing.
+- `resource_attributes` cannot be combined with `tracer_provider`; build that provider
+  with `Resource.create(resource_attributes)` and pass it instead (`ValueError` before
+  any state changes).
+
+### Per-run attributes
+
+For values that vary by run (e.g. run tags), `traced_executor()` accepts `attributes=`:
 
 ```python
 traced_executor(
@@ -1903,39 +1903,20 @@ traced_executor(
 )
 ```
 
-The callback is called once in the run worker when the run span opens, with the
-`DagsterRun`, and returns a mapping of extra attributes. Its attributes are merged
-under the built-in `dagster.*` attributes, so the built-ins win on a clash. They are
-set on the run span only -- not on graph or step spans, which stay with
-`@traced(attributes=...)` (or `traced_dbt(attributes=...)`) per step. A callback that
-raises, or returns something that is not a mapping, logs a warning (logger
-`dagster_otel._run_span`) and costs the run span only its custom attributes; it never
-fails the run. With `OTEL_SDK_DISABLED=true` the callback is not called because the
-executor bypasses tracing entirely. The callback is captured by the wrapped executor
-definition, so it survives `configured()`; wrapping an already-wrapped executor with
-another `attributes=` raises `ValueError` rather than silently dropping one callback.
-Attributes are written to a span when it opens, like `@traced(attributes=...)`.
+The callback runs once in the run worker when the run span opens, receives the
+`DagsterRun` and returns a mapping. Its attributes go on the root run span only (not
+graph or step spans, which use `@traced(attributes=...)` or
+`traced_dbt(attributes=...)`), merged under the built-in `dagster.*` attributes so
+built-ins win on clashes. If it raises or returns a non-mapping, a warning is logged
+on `dagster_otel._run_span` and the run span simply has no custom attributes; the run
+still succeeds. `OTEL_SDK_DISABLED=true` skips tracing and the callback. The callback
+is captured by the wrapped definition and survives `configured()`; re-wrapping an
+already-wrapped executor with another `attributes=` raises `ValueError`.
 
-Resource scope and failure modes:
-
-- The resource belongs to the process-wide provider, so call `configure(...)` at the
-  top of the module defining `Definitions` (or otherwise before the first `@traced()`
-  call) in **every process** that should carry it; a step subprocess that never runs
-  `configure()` will not get code-only attributes.
-- If a provider is already installed globally, or an earlier `configure(tracer_provider=...)`
-  supplied one, its resource cannot be changed: `configure(resource_attributes=...)`
-  logs a warning and does nothing.
-- `resource_attributes` cannot be combined with `tracer_provider` -- that provider owns
-  its resource, so build it with `Resource.create(resource_attributes)` yourself and
-  pass it to `configure(tracer_provider=...)`. Combining both raises `ValueError`
-  before any state changes.
-
-Tests are in `tests/test_configure_resource_attributes.py` (merged defaults and SDK
-attributes, env attrs preserved with code winning on clashes, spans created through
-the export branch carrying the attrs, warnings with an existing/previous provider, and
-the mutual-exclusion error leaving settings untouched) and `tests/test_run_span.py`
-(per-run callback on the run span only, built-in precedence, failing and non-mapping
-callbacks, SDK-disabled skip, and surviving `configured()`).
+Tests are in `tests/test_configure_resource_attributes.py` (defaults/SDK/env merge,
+OTLP branch spans, warnings, mutual exclusion) and `tests/test_run_span.py` (callback
+receives the real run, run-span-only scope, built-in precedence, failing callback,
+SDK-disabled skip, `configured()` survival).
 
 ## License
 

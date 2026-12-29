@@ -259,19 +259,15 @@ run links back to the run it retried.
   is never exported, and the steps that did run show a parent that is missing.
 - **`execute_in_process()`** ignores the job's executor, so it emits no run span.
 
-To add attributes that vary per run, pass `attributes=`; it gets the `DagsterRun` and
-returns a dict for the run span only:
+For per-run attributes on the run span only, pass `attributes=`; it receives the `DagsterRun`:
 
 ```python
 executor=traced_executor(
-    multiprocess_executor,
-    attributes=lambda run: {"team": run.tags.get("team", "")},
+    multiprocess_executor, attributes=lambda run: {"team": run.tags.get("team", "")}
 )
 ```
 
-Built-in `dagster.*` attributes win on clashes, and a broken callback logs a warning
-without failing the run. Use [`configure(resource_attributes=...)`](#resource-attributes-in-code)
-for deployment-wide values on every span, and `@traced(attributes=...)` for a step span.
+Built-in `dagster.*` attributes win on clashes, and a failing callback warns without failing the run. Use [`configure(resource_attributes=...)`](#resource-attributes-in-code) for deployment-wide values, and `@traced(attributes=...)` for step spans.
 
 ### dbt
 
@@ -379,8 +375,7 @@ tradeoff this makes.
 
 ### Resource attributes in code
 
-Pass `resource_attributes=` to `configure()` instead of setting
-`OTEL_RESOURCE_ATTRIBUTES`:
+Pass `resource_attributes=` to `configure()` instead of setting `OTEL_RESOURCE_ATTRIBUTES`:
 
 ```python
 import dagster_otel
@@ -393,17 +388,7 @@ dagster_otel.configure(
 )
 ```
 
-Values merge onto `Resource.create()`: env-derived attributes and SDK defaults remain,
-and code values win on clashes. Every span from the provider -- including the root run
-span -- carries them.
-
-Resource attributes are static and process-wide. Call `configure(...)` before the first
-traced step in each process. For values that vary per run, use
-[`traced_executor(attributes=...)`](#one-span-for-the-whole-run-optional) for the run span
-or [`@traced(attributes=...)`](#your-own-attributes) for a step span. If a provider
-already exists, a warning is logged and the attributes are ignored.
-`resource_attributes` cannot be combined with `tracer_provider`; give that provider your
-own `Resource` instead.
+Values merge onto `Resource.create()` (env-derived attributes and SDK defaults remain; code wins on clashes) and apply to every span from the provider. Call `configure()` before the first traced step in each process; if a provider already exists, a warning is logged and the attributes are ignored. `resource_attributes` cannot be combined with `tracer_provider` -- give that provider your own `Resource` instead. For per-run values use [`traced_executor(attributes=...)`](#one-span-for-the-whole-run-optional); for step values use [`@traced(attributes=...)`](#your-own-attributes).
 
 ### Already have a `TracerProvider`?
 

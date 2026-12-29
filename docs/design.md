@@ -1854,6 +1854,20 @@ Costs, accepted:
 - The external-trace-context tag (`EXTERNAL_TRACE_CONTEXT_TAG_KEY`) is still read by
   every step: it is set by the caller, not written here.
 
+## Flush pending spans on normal process exit (2026-12-29)
+
+`dg launch --job` and `dagster job execute` exit right after the run returns.
+`configure()`'s own provider uses `SimpleSpanProcessor`, but a caller-supplied or
+pre-existing provider can use `BatchSpanProcessor` and lose its final batch at exit.
+`configure()` registers one `atexit` hook that calls `force_flush()` on the active
+provider, skipping providers without it and logging flush errors rather than failing the
+process. Abrupt termination bypasses `atexit`.
+
+Verified with `dg launch --job` against a real collector with a 10-minute batch delay and
+`shutdown_on_exit=False`: spans arrived during teardown, while a control without the hook
+exported nothing. `tests/test_exit_flush.py` covers supplied and pre-existing global
+providers.
+
 ## License
 
 MIT -- matches [dagster-prometheus-exporter](https://github.com/HirofumiTsuda/dagster-prometheus-exporter)

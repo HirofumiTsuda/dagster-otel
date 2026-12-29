@@ -356,6 +356,11 @@ there's nothing else to wire up, no `@resource`/`required_resource_keys` needed.
 `configure()` yourself only if you want configuration to happen eagerly (e.g. at
 `Definitions` load time) rather than lazily on first use.
 
+On normal process exit (including `dg launch --job` and `dagster job execute`),
+dagster-otel calls `force_flush()` on the active provider, so spans queued in a
+`BatchSpanProcessor` are exported even when you supplied the provider or set
+`shutdown_on_exit=False`. Abrupt termination (`os._exit`, `SIGKILL`) is not covered.
+
 Without `OTEL_EXPORTER_OTLP_ENDPOINT`/`..._TRACES_ENDPOINT` set, no real OTLP exporter
 is created at all -- spans are still created (propagation and log correlation keep
 working), just never sent anywhere, so trying `@traced()` with zero setup never makes

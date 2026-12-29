@@ -15,6 +15,7 @@ building a parallel config surface. Set OTEL_SERVICE_NAME / OTEL_EXPORTER_OTLP_E
 (or OTEL_EXPORTER_OTLP_TRACES_ENDPOINT) instead of passing values here.
 """
 
+import atexit
 import contextvars
 import functools
 import hashlib
@@ -286,6 +287,37 @@ def _warn_about_generator(generator_name: str) -> None:
     )
 
 
+_exit_flush_registered = False
+
+
+def _register_exit_flush() -> None:
+    """Register the process-exit flush once (`configure()` runs on every step)."""
+    global _exit_flush_registered
+    if _exit_flush_registered:
+        return
+    atexit.register(_flush_active_provider)
+    _exit_flush_registered = True
+
+
+def _flush_active_provider() -> None:
+    """Flush queued spans in the active provider (supplied, global, or auto-installed)
+    on normal interpreter exit. Export failures are logged, never raised."""
+    provider: object | None = _Settings.tracer_provider
+    if provider is None:
+        provider = trace.get_tracer_provider()
+        if isinstance(provider, trace.ProxyTracerProvider):
+            return
+    force_flush = getattr(provider, "force_flush", None)
+    if not callable(force_flush):
+        return
+    try:
+        force_flush()
+    except Exception:  # noqa: BLE001 -- exit must not fail because telemetry did
+        get_dagster_logger().warning(
+            "dagster-otel: could not flush pending spans on process exit", exc_info=True
+        )
+
+
 def configure(*, tracer_provider: trace.TracerProvider | None = None) -> None:
     """Set up a TracerProvider for the current process, from env vars only
     (OTEL_SERVICE_NAME, OTEL_EXPORTER_OTLP_ENDPOINT / _TRACES_ENDPOINT, etc. -- see
@@ -311,8 +343,10 @@ def configure(*, tracer_provider: trace.TracerProvider | None = None) -> None:
 
     Uses SimpleSpanProcessor rather than BatchSpanProcessor: Dagster's multiprocess
     and k8s executors mean a step's process usually exits shortly after its work is
-    done, and BatchSpanProcessor can drop the final batch on exit. If span volume
-    becomes a bottleneck for high-throughput jobs, revisit this.
+    done, and synchronous export gets the span out before the process ends. As a
+    fallback for caller-supplied or pre-existing providers, the first call to
+    `configure()` registers an `atexit` hook that calls `force_flush()` on the active
+    provider. If span volume becomes a bottleneck for high-throughput jobs, revisit this.
 
     No real OTLP exporter is attached at all unless `_export_configured()` says the
     caller has actually opted into one (Issue #16) -- confirmed: `OTLPSpanExporter()`
@@ -348,6 +382,7 @@ def configure(*, tracer_provider: trace.TracerProvider | None = None) -> None:
     story. Both branches above construct their own `TracerProvider`, so this
     applies regardless of whether a real exporter ends up attached.
     """
+    _register_exit_flush()
     if tracer_provider is not None:
         # Issue #92: send dagster-otel's spans to this provider, and leave the global one
         # alone. Not installed globally, and later `configure()` calls (`traced()` makes

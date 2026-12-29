@@ -19,6 +19,10 @@ If the run was seeded with an external trace context (`EXTERNAL_TRACE_CONTEXT_TA
 which `traced_sensor()`/`traced_schedule()` also write for the runs they launch), the
 run span is a child of that context and the whole run shares its trace_id.
 
+`traced_executor(..., attributes=...)` accepts an optional callback that receives the
+`DagsterRun` when the run span opens and returns extra attributes for that span (Issue
+#161), for values such as run tags that differ per run.
+
 Known limits, all of the "the run worker itself died" kind: if the run worker is
 killed (OOM, node loss) the run span is never ended, so never exported, and the steps
 that did run point at a parent that isn't there. `execute_in_process()` ignores the
@@ -30,7 +34,7 @@ is not visible while its run is going; see `_emit_graph_spans`.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from dagster import AssetKey, ExecutorDefinition
@@ -38,6 +42,7 @@ from dagster._core.events import DagsterEvent, DagsterEventType
 from dagster._core.executor.base import Executor
 from opentelemetry import trace
 from opentelemetry.trace import Link, SpanContext, Status, StatusCode, TraceFlags
+from opentelemetry.util.types import AttributeValue
 
 from dagster_otel._dagster_compat import (
     GraphInstance,
@@ -78,6 +83,10 @@ logger = logging.getLogger(__name__)
 #: (`__ASSET_JOB`), which would otherwise be the same unhelpful name for every
 #: materialization. All of them are still in the `dagster.asset_keys` attribute.
 _MAX_ASSET_KEYS_IN_NAME = 3
+
+#: What `traced_executor(attributes=...)` takes (Issue #161): called once with the
+#: `DagsterRun` as the run span opens, returning the extra attributes to put on it.
+RunAttributes = Callable[[Any], Mapping[str, AttributeValue]]
 
 
 def run_span_context(run_id: str, external: SpanContext | None = None) -> SpanContext:
@@ -204,6 +213,23 @@ def _span_name_and_attributes(
     return f"run {run.job_name}", attributes
 
 
+def _user_attributes(run: Any, attributes: RunAttributes | None) -> dict[str, AttributeValue]:
+    """The extra attributes for the run span (Issue #161). A callback that raises, or
+    returns something that is not a mapping, costs the run span its custom attributes
+    and a warning, never the run itself: telemetry does not fail a run."""
+    if attributes is None:
+        return {}
+    try:
+        return dict(attributes(run))
+    except Exception:
+        logger.warning(
+            "the `attributes` callback of traced_executor() failed; "
+            "the run span has no custom attributes",
+            exc_info=True,
+        )
+        return {}
+
+
 def _emit_graph_spans(
     instance: Any, job_def: Any, run_id: str, external: SpanContext | None
 ) -> None:
@@ -265,8 +291,9 @@ def _emit_graph_spans(
 
 
 class _TracedExecutor(Executor):
-    def __init__(self, inner: Executor) -> None:
+    def __init__(self, inner: Executor, attributes: RunAttributes | None = None) -> None:
         self._inner = inner
+        self._attributes = attributes
 
     @property
     def retries(self) -> RetryMode:
@@ -306,7 +333,13 @@ class _TracedExecutor(Executor):
             links.append(Link(run_span_context(run.parent_run_id)))
 
         job_def = plan_context.job.get_definition()
-        name, attributes = _span_name_and_attributes(run, job_def.asset_layer.executable_asset_keys)
+        name, builtin_attributes = _span_name_and_attributes(
+            run, job_def.asset_layer.executable_asset_keys
+        )
+        attributes = _user_attributes(run, self._attributes)
+        # Issue #39/#161: the user's attributes go on first, so a `dagster.*` key of the
+        # built-in ones always reports what Dagster says, whatever the callback did.
+        attributes.update(builtin_attributes)
         record = instance.get_run_record_by_id(run.run_id)
         started_at = record.start_time if record is not None else None
 
@@ -364,7 +397,9 @@ class _TracedExecutorDefinition(ExecutorDefinition):
         )
 
 
-def traced_executor(executor_def: ExecutorDefinition) -> ExecutorDefinition:
+def traced_executor(
+    executor_def: ExecutorDefinition, *, attributes: RunAttributes | None = None
+) -> ExecutorDefinition:
     """Wrap `executor_def` so every run emits a run-level root span, and every
     `@traced()` step of it parents under that span (Issue #136).
 
@@ -373,19 +408,41 @@ def traced_executor(executor_def: ExecutorDefinition) -> ExecutorDefinition:
     or per job, `@job(executor_def=traced_executor(k8s_job_executor))`. A job with its
     own `executor_def` ignores the one on `Definitions`, so wrap that one instead.
 
+    Pass `attributes=` to add attributes that vary per run to the run span only (Issue
+    #161):
+
+        executor=traced_executor(
+            multiprocess_executor,
+            attributes=lambda run: {"team": run.tags.get("team", "")},
+        )
+
+    The callback is called once in the run worker when the run span opens, with the
+    `DagsterRun`, and returns a mapping of extra attributes. Built-in `dagster.*`
+    attributes win on a key clash. A callback that raises, or returns something that
+    is not a mapping, logs a warning and leaves the run span without custom attributes;
+    it never fails the run. Graph and step spans do not get these attributes; use
+    `@traced(attributes=...)` for a step span. For deployment-wide values shared by
+    every span, use `configure(resource_attributes=...)` or `OTEL_RESOURCE_ATTRIBUTES`
+    instead.
+
     Wrap an already-`configured()` executor, or call `configured()` on the result; both
     work. The run worker is the process that emits the run span, so it needs the same
     `OTEL_*` exporter settings the steps have. Under `K8sRunLauncher` that means the
     run pod's environment too, not only the step pods'.
     """
     if isinstance(executor_def, _TracedExecutorDefinition):
-        return executor_def
+        if attributes is None:
+            return executor_def
+        raise ValueError(
+            "this executor is already wrapped by traced_executor(); "
+            "pass `attributes=` on the original call instead"
+        )
     inner_creation_fn = executor_def.executor_creation_fn
     if inner_creation_fn is None:
         raise ValueError(f"executor {executor_def.name!r} has no executor_creation_fn to wrap")
 
     def creation_fn(init_context: Any) -> Executor:
-        return _TracedExecutor(inner_creation_fn(init_context))
+        return _TracedExecutor(inner_creation_fn(init_context), attributes)
 
     return _TracedExecutorDefinition(
         name=executor_def.name,

@@ -333,12 +333,13 @@ Verified end-to-end (`no_resource_test` fixture): a job with **zero** `@resource
 `OTEL_SERVICE_NAME`/`OTEL_EXPORTER_OTLP_ENDPOINT` set as env vars, produces a correctly
 nested trace in Jaeger under the expected service name.
 
-`configure()` takes **no arguments** -- also raised in the design chat, and correct:
-its only caller (`_traced_span`) never had a Python-level value to pass in the first
-place, so a `service_name`/`otlp_endpoint` parameter surface would exist for literally
-nobody. Set `OTEL_SERVICE_NAME` / `OTEL_EXPORTER_OTLP_ENDPOINT` instead -- consistent
-with this module's actual policy (defer to env vars, don't build a parallel config
-surface) rather than in tension with it. `configure()` stays exported for the one
+`configure()` originally took **no arguments** -- also raised in the design chat, and
+correct at the time: its only caller (`_traced_span`) never had a Python-level value
+to pass in the first place, so a `service_name`/`otlp_endpoint` parameter surface
+would exist for literally nobody. Set `OTEL_SERVICE_NAME` /
+`OTEL_EXPORTER_OTLP_ENDPOINT` instead -- consistent with this module's actual policy
+(defer to env vars, don't build a parallel config surface) rather than in tension with
+it. `configure()` stays exported for the one
 remaining real case: calling it eagerly (e.g. from a `@resource`) if you want
 configuration to happen before any step runs rather than lazily on first `@traced()`
 use.
@@ -1853,6 +1854,69 @@ Costs, accepted:
   Without it, the tags are still how a step finds its parent.
 - The external-trace-context tag (`EXTERNAL_TRACE_CONTEXT_TAG_KEY`) is still read by
   every step: it is set by the caller, not written here.
+
+## Root trace attributes (Issue #161, 2026-12-29)
+
+Issue #161 asked for deployment metadata on the root trace without hard-wiring
+attribute names. Two generic layers cover it: process-wide resource attributes and a
+per-run callback on the root run span.
+
+### Resource attributes
+
+`OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME` already set resource attributes via
+env; `configure(resource_attributes=...)` adds the in-code path:
+
+```python
+dagster_otel.configure(
+    resource_attributes={
+        "deployment.environment.name": "staging",
+        "service.name": "my_pipeline",
+    }
+)
+```
+
+`configure()` passes a plain dict to `Resource.create()`, so SDK defaults and
+env-derived attributes remain and code values win on clashes. Both provider branches
+(no exporter and OTLP) share that `Resource`, and every span the provider creates --
+run, graph and step -- carries the attributes.
+
+Resource scope and failure modes:
+
+- The resource belongs to the process-wide provider: call `configure(...)` before the
+  first `@traced()` call in **every process** that should carry it (e.g. at the top of
+  the module defining `Definitions`). A step subprocess that never calls it gets no
+  code-only attributes.
+- If a provider is already installed or was passed earlier, its resource cannot be
+  changed; `configure(resource_attributes=...)` logs a warning and does nothing.
+- `resource_attributes` cannot be combined with `tracer_provider`; build that provider
+  with `Resource.create(resource_attributes)` and pass it instead (`ValueError` before
+  any state changes).
+
+### Per-run attributes
+
+For values that vary by run (e.g. run tags), `traced_executor()` accepts `attributes=`:
+
+```python
+traced_executor(
+    multiprocess_executor,
+    attributes=lambda run: {"team": run.tags.get("team", "")},
+)
+```
+
+The callback runs once in the run worker when the run span opens, receives the
+`DagsterRun` and returns a mapping. Its attributes go on the root run span only (not
+graph or step spans, which use `@traced(attributes=...)` or
+`traced_dbt(attributes=...)`), merged under the built-in `dagster.*` attributes so
+built-ins win on clashes. If it raises or returns a non-mapping, a warning is logged
+on `dagster_otel._run_span` and the run span simply has no custom attributes; the run
+still succeeds. `OTEL_SDK_DISABLED=true` skips tracing and the callback. The callback
+is captured by the wrapped definition and survives `configured()`; re-wrapping an
+already-wrapped executor with another `attributes=` raises `ValueError`.
+
+Tests are in `tests/test_configure_resource_attributes.py` (defaults/SDK/env merge,
+OTLP branch spans, warnings, mutual exclusion) and `tests/test_run_span.py` (callback
+receives the real run, run-span-only scope, built-in precedence, failing callback,
+SDK-disabled skip, `configured()` survival).
 
 ## License
 

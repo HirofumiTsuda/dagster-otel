@@ -8,17 +8,19 @@ inventing our own config surface -- including service name. Verified:
 `OTEL_SERVICE_NAME` automatically, and adds standard attributes for free
 (`telemetry.sdk.*`, `service.instance.id`) that a bare `Resource(...)` doesn't.
 
-`configure()` deliberately takes no arguments -- its only caller is `traced()`'s
-internal auto-configure-on-first-use, which never had a Python-level value to pass in
-the first place, and this module's whole point is deferring to env vars rather than
-building a parallel config surface. Set OTEL_SERVICE_NAME / OTEL_EXPORTER_OTLP_ENDPOINT
-(or OTEL_EXPORTER_OTLP_TRACES_ENDPOINT) instead of passing values here.
+By default `configure()` defers to these env vars rather than requiring a parallel
+config surface: set OTEL_SERVICE_NAME / OTEL_EXPORTER_OTLP_ENDPOINT (or
+OTEL_EXPORTER_OTLP_TRACES_ENDPOINT) in the environment. For callers that configure in
+code, `configure(resource_attributes=...)` adds resource attributes on top of
+`Resource.create()`'s env-derived defaults, and `configure(tracer_provider=...)`
+accepts a fully configured provider.
 """
 
 import contextvars
 import functools
 import hashlib
 import os
+from collections.abc import Mapping
 
 from dagster import get_dagster_logger
 from opentelemetry import trace
@@ -32,6 +34,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
 from opentelemetry.sdk.trace.id_generator import IdGenerator, RandomIdGenerator
+from opentelemetry.util.types import AttributeValue
 
 #: Set by _propagation.py's _seed_run_root_context(), immediately before starting a
 #: span that found no real parent to attach to -- read by
@@ -286,10 +289,24 @@ def _warn_about_generator(generator_name: str) -> None:
     )
 
 
-def configure(*, tracer_provider: trace.TracerProvider | None = None) -> None:
-    """Set up a TracerProvider for the current process, from env vars only
+def _warn_resource_attributes_ignored() -> None:
+    get_dagster_logger().warning(
+        "dagster-otel: configure(resource_attributes=...) was called, but a "
+        "TracerProvider was already configured in this process, so the resource "
+        "attributes were not applied. Build a provider with "
+        "Resource.create(resource_attributes) and pass it to "
+        "configure(tracer_provider=...) instead."
+    )
+
+
+def configure(
+    *,
+    tracer_provider: trace.TracerProvider | None = None,
+    resource_attributes: Mapping[str, AttributeValue] | None = None,
+) -> None:
+    """Set up a TracerProvider for the current process, from env vars
     (OTEL_SERVICE_NAME, OTEL_EXPORTER_OTLP_ENDPOINT / _TRACES_ENDPOINT, etc. -- see
-    module docstring).
+    module docstring), optionally with extra resource attributes set in code.
 
     Called automatically by `traced()` the first time it runs in a given process, so
     **you don't need to call this yourself** for ordinary use. Exported for the one
@@ -302,6 +319,19 @@ def configure(*, tracer_provider: trace.TracerProvider | None = None) -> None:
         generator are too. Give it `DeterministicRunIdGenerator()` or a run with several
         independent root steps is split across traces (a warning says so). Calling
         `configure(tracer_provider=...)` again replaces the provider.
+
+    :param resource_attributes: Extra OpenTelemetry resource attributes for the
+        provider `configure()` builds, e.g.
+        `{"deployment.environment.name": "staging"}`. They are merged on top of
+        `Resource.create()` with the same rules as `OTEL_RESOURCE_ATTRIBUTES`: the
+        env-derived defaults and SDK attributes remain, and code values win on a key
+        clash. Every span created by that provider in this process -- run, graph and
+        step -- carries them. Call `configure(resource_attributes=...)` before the
+        first `@traced()` call in every process that should carry them (for example at
+        the top of the module defining your `Definitions`). If a TracerProvider was
+        already installed, its resource cannot be changed and a warning says so. Cannot
+        be combined with `tracer_provider`; build that provider with your own
+        `Resource` instead.
 
     Safe to call more than once, from as many places as you like:
     `trace.set_tracer_provider()` is already idempotent by itself (a second call logs
@@ -349,6 +379,13 @@ def configure(*, tracer_provider: trace.TracerProvider | None = None) -> None:
     applies regardless of whether a real exporter ends up attached.
     """
     if tracer_provider is not None:
+        if resource_attributes is not None:
+            raise ValueError(
+                "pass either `resource_attributes` or a configured `tracer_provider`, "
+                "not both: the given provider owns its resource; build it with "
+                "`TracerProvider(resource=Resource.create(resource_attributes), ...)` "
+                "instead."
+            )
         # Issue #92: send dagster-otel's spans to this provider, and leave the global one
         # alone. Not installed globally, and later `configure()` calls (`traced()` makes
         # one on first use) don't install one either, so the caller's choice stands.
@@ -358,6 +395,8 @@ def configure(*, tracer_provider: trace.TracerProvider | None = None) -> None:
         _warn_if_run_traces_will_split(tracer_provider)
         return
     if _Settings.tracer_provider is not None:
+        if resource_attributes is not None:
+            _warn_resource_attributes_ignored()
         return
 
     existing = trace.get_tracer_provider()
@@ -366,12 +405,18 @@ def configure(*, tracer_provider: trace.TracerProvider | None = None) -> None:
         # another instrumented library), or an earlier call here did. Installing is a
         # no-op either way, and the SDK logs "Overriding of current TracerProvider is
         # not allowed" on each attempt -- once per step under `in_process`. Leave it.
+        if resource_attributes is not None:
+            _warn_resource_attributes_ignored()
         _warn_if_run_traces_will_split(existing)
         return
 
+    resource = Resource.create(
+        dict(resource_attributes) if resource_attributes is not None else None
+    )
+
     if not _export_configured():
         trace.set_tracer_provider(
-            TracerProvider(resource=Resource.create(), id_generator=DeterministicRunIdGenerator())
+            TracerProvider(resource=resource, id_generator=DeterministicRunIdGenerator())
         )
         return
 
@@ -381,8 +426,6 @@ def configure(*, tracer_provider: trace.TracerProvider | None = None) -> None:
     )
     timeout = None if has_explicit_timeout else _DEFAULT_OTLP_TIMEOUT_SECONDS
 
-    provider = TracerProvider(
-        resource=Resource.create(), id_generator=DeterministicRunIdGenerator()
-    )
+    provider = TracerProvider(resource=resource, id_generator=DeterministicRunIdGenerator())
     provider.add_span_processor(SimpleSpanProcessor(_build_otlp_exporter(timeout)))
     trace.set_tracer_provider(provider)

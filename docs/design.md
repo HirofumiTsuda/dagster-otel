@@ -333,12 +333,13 @@ Verified end-to-end (`no_resource_test` fixture): a job with **zero** `@resource
 `OTEL_SERVICE_NAME`/`OTEL_EXPORTER_OTLP_ENDPOINT` set as env vars, produces a correctly
 nested trace in Jaeger under the expected service name.
 
-`configure()` takes **no arguments** -- also raised in the design chat, and correct:
-its only caller (`_traced_span`) never had a Python-level value to pass in the first
-place, so a `service_name`/`otlp_endpoint` parameter surface would exist for literally
-nobody. Set `OTEL_SERVICE_NAME` / `OTEL_EXPORTER_OTLP_ENDPOINT` instead -- consistent
-with this module's actual policy (defer to env vars, don't build a parallel config
-surface) rather than in tension with it. `configure()` stays exported for the one
+`configure()` originally took **no arguments** -- also raised in the design chat, and
+correct at the time: its only caller (`_traced_span`) never had a Python-level value
+to pass in the first place, so a `service_name`/`otlp_endpoint` parameter surface
+would exist for literally nobody. Set `OTEL_SERVICE_NAME` /
+`OTEL_EXPORTER_OTLP_ENDPOINT` instead -- consistent with this module's actual policy
+(defer to env vars, don't build a parallel config surface) rather than in tension with
+it. `configure()` stays exported for the one
 remaining real case: calling it eagerly (e.g. from a `@resource`) if you want
 configuration to happen before any step runs rather than lazily on first `@traced()`
 use.
@@ -1853,6 +1854,62 @@ Costs, accepted:
   Without it, the tags are still how a step finds its parent.
 - The external-trace-context tag (`EXTERNAL_TRACE_CONTEXT_TAG_KEY`) is still read by
   every step: it is set by the caller, not written here.
+
+## Root trace attributes via resource attributes (Issue #161, 2026-12-29)
+
+Issue #161 asked for deployment-level metadata such as
+`deployment.environment.name` on the root trace, without hard-wiring specific
+attribute names into the library. The root run span already carries the built-in
+`dagster.*` span attributes; deployment metadata belongs on the OpenTelemetry
+`Resource` instead, so every span from the provider -- run, graph and step -- carries
+it automatically, and the library stays generic.
+
+Resource attributes live on the `TracerProvider`'s immutable `Resource`, not on an
+individual span: `OTEL_RESOURCE_ATTRIBUTES`/`OTEL_SERVICE_NAME` were previously the
+only way to set them without replacing the provider. `configure()` now also accepts
+`resource_attributes=`:
+
+```python
+dagster_otel.configure(
+    resource_attributes={
+        "deployment.environment.name": "staging",
+        "service.name": "my_pipeline",
+    }
+)
+```
+
+`configure()` passes a plain dict of the values to `Resource.create()`, so the SDK's
+standard attributes (`telemetry.sdk.*`, `service.instance.id`) and env-derived
+attributes remain; code values win on a key clash, just as explicit attributes passed
+to `Resource.create()` take precedence over env-derived ones. Both the
+no-exporter and OTLP-exporter branches construct their provider with that same
+`Resource`, and every span the provider creates in the process -- run, graph and step
+-- carries the attributes automatically.
+
+This is deliberately process/deployment-scoped rather than per-run: resource
+attributes cannot be changed once the provider exists, so values that vary per run
+(for example from run tags) remain the job of span attributes set inside a step, as
+with `@traced(attributes=...)`. `traced_executor()` is unchanged and opens only the
+built-in run span attributes.
+
+Scope and failure modes:
+
+- The resource belongs to the process-wide provider, so call `configure(...)` at the
+  top of the module defining `Definitions` (or otherwise before the first `@traced()`
+  call) in **every process** that should carry it; a step subprocess that never runs
+  `configure()` will not get code-only attributes.
+- If a provider is already installed globally, or an earlier `configure(tracer_provider=...)`
+  supplied one, its resource cannot be changed: `configure(resource_attributes=...)`
+  logs a warning and does nothing.
+- `resource_attributes` cannot be combined with `tracer_provider` -- that provider owns
+  its resource, so build it with `Resource.create(resource_attributes)` yourself and
+  pass it to `configure(tracer_provider=...)`. Combining both raises `ValueError`
+  before any state changes.
+
+Tests are in `tests/test_configure_resource_attributes.py`: merged defaults and SDK
+attributes, env attrs preserved with code winning on clashes, spans created through
+the export branch carrying the attrs, warnings with an existing/previous provider, and
+the mutual-exclusion error leaving settings untouched.
 
 ## License
 

@@ -4,6 +4,17 @@ All notable changes to this project are documented here. Format loosely
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.9.0](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.9.0) - 2026-12-29
+
+### Added
+
+- **`traced_executor(..., attributes=...)`: your own attributes on the run span** ([#161](https://github.com/HirofumiTsuda/dagster-otel/issues/161), [#162](https://github.com/HirofumiTsuda/dagster-otel/pull/162)). A function that takes the `DagsterRun` and returns a dict, for values that differ per run, such as run tags. It is called once in the run worker as the run span opens. The built-in `dagster.*` attributes win on a clash, and a callback that raises, or returns something that is not a dict, costs the run span its custom attributes and logs a warning, never the run. The attributes go on the run span only, not on graph or step spans (use `traced(attributes=...)` for a step). Wrapping an already wrapped executor again with `attributes=` raises `ValueError`.
+- **`configure(resource_attributes=...)`: resource attributes set in code** ([#162](https://github.com/HirofumiTsuda/dagster-otel/pull/162)). For values that are the same for the whole deployment but have to be computed, such as `deployment.environment.name`. They are merged onto `Resource.create()`, so `OTEL_RESOURCE_ATTRIBUTES` still applies and the value in code wins on a clash. Every span of the process carries them. Call it before the first traced step in every process, for example at the top of the module that defines your `Definitions`. If a `TracerProvider` already exists they are ignored with a warning, and passing them together with `tracer_provider=` raises `ValueError`.
+
+### Thanks
+
+- [@OneCyrus](https://github.com/OneCyrus) asked for this in #161 and wrote both features in #162.
+
 ## [0.8.0](https://github.com/HirofumiTsuda/dagster-otel/releases/tag/v0.8.0) - 2026-12-09
 
 ### Added

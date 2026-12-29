@@ -1855,14 +1855,20 @@ Costs, accepted:
 - The external-trace-context tag (`EXTERNAL_TRACE_CONTEXT_TAG_KEY`) is still read by
   every step: it is set by the caller, not written here.
 
-## Root trace attributes via resource attributes (Issue #161, 2026-12-29)
+## Root trace attributes (Issue #161, 2026-12-29)
 
 Issue #161 asked for deployment-level metadata such as
 `deployment.environment.name` on the root trace, without hard-wiring specific
 attribute names into the library. The root run span already carries the built-in
-`dagster.*` span attributes; deployment metadata belongs on the OpenTelemetry
-`Resource` instead, so every span from the provider -- run, graph and step -- carries
-it automatically, and the library stays generic.
+`dagster.*` span attributes, and callers need two generic layers on top of them:
+deployment-wide resource attributes, and per-run attributes for values that vary
+between runs (for example run tags).
+
+### Resource attributes
+
+Deployment metadata belongs on the OpenTelemetry `Resource`, so every span from the
+provider -- run, graph and step -- carries it automatically, and the library stays
+generic.
 
 Resource attributes live on the `TracerProvider`'s immutable `Resource`, not on an
 individual span: `OTEL_RESOURCE_ATTRIBUTES`/`OTEL_SERVICE_NAME` were previously the
@@ -1887,12 +1893,30 @@ no-exporter and OTLP-exporter branches construct their provider with that same
 -- carries the attributes automatically.
 
 This is deliberately process/deployment-scoped rather than per-run: resource
-attributes cannot be changed once the provider exists, so values that vary per run
-(for example from run tags) remain the job of span attributes set inside a step, as
-with `@traced(attributes=...)`. `traced_executor()` is unchanged and opens only the
-built-in run span attributes.
+attributes cannot be changed once the provider exists. Per-run values go on the root
+run span through the `attributes=` callback added to `traced_executor()`:
 
-Scope and failure modes:
+```python
+traced_executor(
+    multiprocess_executor,
+    attributes=lambda run: {"team": run.tags.get("team", "")},
+)
+```
+
+The callback is called once in the run worker when the run span opens, with the
+`DagsterRun`, and returns a mapping of extra attributes. Its attributes are merged
+under the built-in `dagster.*` attributes, so the built-ins win on a clash. They are
+set on the run span only -- not on graph or step spans, which stay with
+`@traced(attributes=...)` (or `traced_dbt(attributes=...)`) per step. A callback that
+raises, or returns something that is not a mapping, logs a warning (logger
+`dagster_otel._run_span`) and costs the run span only its custom attributes; it never
+fails the run. With `OTEL_SDK_DISABLED=true` the callback is not called because the
+executor bypasses tracing entirely. The callback is captured by the wrapped executor
+definition, so it survives `configured()`; wrapping an already-wrapped executor with
+another `attributes=` raises `ValueError` rather than silently dropping one callback.
+Attributes are written to a span when it opens, like `@traced(attributes=...)`.
+
+Resource scope and failure modes:
 
 - The resource belongs to the process-wide provider, so call `configure(...)` at the
   top of the module defining `Definitions` (or otherwise before the first `@traced()`
@@ -1906,10 +1930,12 @@ Scope and failure modes:
   pass it to `configure(tracer_provider=...)`. Combining both raises `ValueError`
   before any state changes.
 
-Tests are in `tests/test_configure_resource_attributes.py`: merged defaults and SDK
+Tests are in `tests/test_configure_resource_attributes.py` (merged defaults and SDK
 attributes, env attrs preserved with code winning on clashes, spans created through
 the export branch carrying the attrs, warnings with an existing/previous provider, and
-the mutual-exclusion error leaving settings untouched.
+the mutual-exclusion error leaving settings untouched) and `tests/test_run_span.py`
+(per-run callback on the run span only, built-in precedence, failing and non-mapping
+callbacks, SDK-disabled skip, and surviving `configured()`).
 
 ## License
 

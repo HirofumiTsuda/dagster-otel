@@ -9,14 +9,16 @@ verify-tracing skill against a real backend.
 """
 
 import json
+import logging
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from dagster import (
     AssetKey,
     AssetOut,
     DagsterInstance,
+    DagsterRun,
     Definitions,
     DynamicOut,
     DynamicOutput,
@@ -235,6 +237,17 @@ def test_wrapping_is_idempotent_and_survives_configured() -> None:
     )
     assert not isinstance(multiprocess_executor, _TracedExecutorDefinition)
     assert isinstance(wrapped, ExecutorDefinition)
+
+
+def test_attributes_survive_configured_and_cannot_be_added_later() -> None:
+    wrapped = traced_executor(multiprocess_executor, attributes=lambda run: {"team": "analytics"})
+    assert isinstance(wrapped, _TracedExecutorDefinition)
+    configured = wrapped.configured({"max_concurrent": 2})
+    assert isinstance(configured, _TracedExecutorDefinition)
+    assert configured.executor_creation_fn is wrapped.executor_creation_fn
+    assert traced_executor(configured) is configured
+    with pytest.raises(ValueError, match="already wrapped"):
+        traced_executor(configured, attributes=lambda run: {"team": "other"})
 
 
 def test_run_span_context_uses_the_external_trace_id_when_given() -> None:
@@ -663,3 +676,158 @@ def untraced_then_failing_job() -> None:
 
 def get_untraced_then_failing_job():  # type: ignore[no-untyped-def]
     return untraced_then_failing_job
+
+
+# --- Issue #161: per-run attributes on the run span ----------------------------------
+
+
+_seen_runs: list[DagsterRun] = []
+
+
+def _tagged_run_attributes(run: DagsterRun) -> dict[str, str]:
+    _seen_runs.append(run)
+    return {
+        "team": run.tags.get("team", ""),
+        "my.run_id": run.run_id,
+        "dagster.run_id": "from-callback",
+        "dagster.job_name": "from-callback",
+    }
+
+
+@job(
+    executor_def=traced_executor(
+        in_process_executor,
+        attributes=_tagged_run_attributes,
+    )
+)
+def run_attributes_job() -> None:
+    root_a()
+
+
+def get_run_attributes_job():  # type: ignore[no-untyped-def]
+    return run_attributes_job
+
+
+@graph
+def run_attributes_graph() -> None:
+    root_a()
+
+
+@job(
+    executor_def=traced_executor(
+        in_process_executor,
+        attributes=_tagged_run_attributes,
+    )
+)
+def graph_run_attributes_job() -> None:
+    run_attributes_graph()
+
+
+def get_graph_run_attributes_job():  # type: ignore[no-untyped-def]
+    return graph_run_attributes_job
+
+
+def _failing_run_attributes(run: DagsterRun) -> dict[str, str]:
+    raise RuntimeError("callback bug")
+
+
+@job(
+    executor_def=traced_executor(
+        in_process_executor,
+        attributes=_failing_run_attributes,
+    )
+)
+def failing_run_attributes_job() -> None:
+    root_a()
+
+
+def get_failing_run_attributes_job():  # type: ignore[no-untyped-def]
+    return failing_run_attributes_job
+
+
+def _non_mapping_run_attributes(run: DagsterRun) -> Any:
+    return 42
+
+
+@job(
+    executor_def=traced_executor(
+        in_process_executor,
+        attributes=_non_mapping_run_attributes,
+    )
+)
+def non_mapping_run_attributes_job() -> None:
+    root_a()
+
+
+def get_non_mapping_run_attributes_job():  # type: ignore[no-untyped-def]
+    return non_mapping_run_attributes_job
+
+
+def test_per_run_attributes_go_on_the_run_span_only(
+    spans: InMemorySpanExporter,
+) -> None:
+    _seen_runs.clear()
+    run_id, success = _run(get_run_attributes_job, tags={"team": "platform"})
+    assert success
+
+    assert len(_seen_runs) == 1
+    assert _seen_runs[0].run_id == run_id
+    assert _seen_runs[0].tags["team"] == "platform"
+
+    run_span = _by_name(spans)["run run_attributes_job"]
+    assert run_span.attributes is not None
+    assert run_span.attributes["team"] == "platform"
+    assert run_span.attributes["my.run_id"] == run_id
+    # The built-in attributes win over a callback that tries to set them.
+    assert run_span.attributes["dagster.run_id"] == run_id
+    assert run_span.attributes["dagster.job_name"] == "run_attributes_job"
+
+    # The callback's attributes are not set on graph or step spans.
+    step_attributes = _by_name(spans)["root_a"].attributes or {}
+    assert "team" not in step_attributes
+    assert "my.run_id" not in step_attributes
+
+    spans.clear()
+    _seen_runs.clear()
+    _, success = _run(get_graph_run_attributes_job, tags={"team": "platform"})
+    assert success
+    graph_span = _by_name(spans)["graph run_attributes_graph"]
+    assert "team" not in (graph_span.attributes or {})
+    assert _by_name(spans)["run graph_run_attributes_job"].attributes["team"] == "platform"
+
+
+def test_a_failing_run_attributes_callback_never_fails_the_run(
+    spans: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="dagster_otel._run_span"):
+        run_id, success = _run(get_failing_run_attributes_job)
+    assert success
+    assert "the `attributes` callback of traced_executor() failed" in caplog.text
+    assert "callback bug" in caplog.text
+    run_span = _by_name(spans)["run failing_run_attributes_job"]
+    assert run_span.attributes is not None
+    assert run_span.attributes["dagster.run_id"] == run_id
+    assert run_span.attributes["dagster.job_name"] == "failing_run_attributes_job"
+
+
+def test_a_non_mapping_run_attributes_callback_never_fails_the_run(
+    spans: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level(logging.WARNING, logger="dagster_otel._run_span"):
+        run_id, success = _run(get_non_mapping_run_attributes_job)
+    assert success
+    assert "the `attributes` callback of traced_executor() failed" in caplog.text
+    run_span = _by_name(spans)["run non_mapping_run_attributes_job"]
+    assert run_span.attributes is not None
+    assert run_span.attributes["dagster.run_id"] == run_id
+
+
+def test_per_run_attributes_callback_is_skipped_when_the_sdk_is_disabled(
+    spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seen_runs.clear()
+    monkeypatch.setenv("OTEL_SDK_DISABLED", "true")
+    _, success = _run(get_run_attributes_job)
+    assert success
+    assert not _seen_runs
+    assert not spans.get_finished_spans()

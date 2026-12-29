@@ -259,6 +259,20 @@ run links back to the run it retried.
   is never exported, and the steps that did run show a parent that is missing.
 - **`execute_in_process()`** ignores the job's executor, so it emits no run span.
 
+To add attributes that vary per run, pass `attributes=`; it gets the `DagsterRun` and
+returns a dict for the run span only:
+
+```python
+executor=traced_executor(
+    multiprocess_executor,
+    attributes=lambda run: {"team": run.tags.get("team", "")},
+)
+```
+
+Built-in `dagster.*` attributes win on clashes, and a broken callback logs a warning
+without failing the run. Use [`configure(resource_attributes=...)`](#resource-attributes-in-code)
+for deployment-wide values on every span, and `@traced(attributes=...)` for a step span.
+
 ### dbt
 
 For `@dbt_assets`, `dagster_otel.dbt.traced_dbt()` is a drop-in replacement for
@@ -384,10 +398,12 @@ and code values win on clashes. Every span from the provider -- including the ro
 span -- carries them.
 
 Resource attributes are static and process-wide. Call `configure(...)` before the first
-traced step in each process, and use [`@traced(attributes=...)`](#your-own-attributes)
-for per-run values. If a provider already exists, a warning is logged and the
-attributes are ignored. `resource_attributes` cannot be combined with
-`tracer_provider`; give that provider your own `Resource` instead.
+traced step in each process. For values that vary per run, use
+[`traced_executor(attributes=...)`](#one-span-for-the-whole-run-optional) for the run span
+or [`@traced(attributes=...)`](#your-own-attributes) for a step span. If a provider
+already exists, a warning is logged and the attributes are ignored.
+`resource_attributes` cannot be combined with `tracer_provider`; give that provider your
+own `Resource` instead.
 
 ### Already have a `TracerProvider`?
 
